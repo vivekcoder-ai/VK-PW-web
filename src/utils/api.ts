@@ -2,6 +2,7 @@ import type {
   AssessmentQuestion,
   ChapterBlueprintAnalysis,
   ExamBlueprint,
+  GeneratedFinalExamPaper,
   GradeAssessmentResponse,
   PyqChapterHotspot,
   PyqHotspotsData,
@@ -189,9 +190,28 @@ export function apiGenerateMockTest(payload: {
     subjectName: string;
     chapterTitle: string;
     marksWeightage?: number;
+    status?: string;
+    isHard?: boolean;
     notes?: string;
   }>;
   blueprint: ExamBlueprint;
+  targetMarks?: number;
+  durationMinutes?: number;
+  examPatternLabel?: string;
+  vaultContextSummary?: string;
+  weakTargetsSummary?: string;
+  linkedBookSummary?: string;
+  driveBookLinks?: Array<{
+    subjectName: string;
+    label: string;
+    url: string;
+  }>;
+  repoExtracts?: Array<{
+    subjectName: string;
+    fileName: string;
+    docCategory: string;
+    excerpt: string;
+  }>;
 }): Promise<GeneratedMockResponse> {
   return postJson<GeneratedMockResponse>('/api/gemini/generate-mock', payload);
 }
@@ -362,4 +382,83 @@ export function apiReschedulePt3(
 ): Promise<ReschedulePt3Response> {
   return postJson<ReschedulePt3Response>('/api/gemini/reschedule-pt3', payload);
 }
+
+export interface StudyAssistantScheduleAction {
+  type:
+    | 'reschedule_chapter'
+    | 'skip_chapter'
+    | 'remove_from_today'
+    | 'clear_today'
+    | 'rebalance_all';
+  subjectId?: string;
+  chapterId?: string;
+  subjectName?: string;
+  chapterTitle?: string;
+  targetDate?: string; // YYYY-MM-DD (used for reschedule_chapter)
+  reason?: string;
+}
+
+export interface StudyAssistantPayload {
+  prompt: string;
+  history?: Array<{ role: 'user' | 'assistant'; text: string }>;
+  syllabusSummary: Record<string, unknown>;
+}
+
+export interface StudyAssistantResponse {
+  reply: string;
+  actions?: StudyAssistantScheduleAction[];
+}
+
+export function apiStudyAssistant(
+  payload: StudyAssistantPayload
+): Promise<StudyAssistantResponse> {
+  return postJson<StudyAssistantResponse>('/api/gemini/study-assistant', payload);
+}
+
+export interface GenerateFinalPaperPayload {
+  subjectId: string;
+  subjectName: string;
+  subjectChapters: Array<{
+    title: string;
+    marksWeightage: number;
+    status: string;
+    isHard?: boolean;
+    termOrigin?: string;
+    priorityTier?: string;
+  }>;
+  targetMarks?: number;
+  durationMinutes?: number;
+  examPreset?: 'annual-70' | 'vault-blueprint' | 'pt4-40' | 'custom';
+  examTypeLabel?: string;
+  pyqPatternSummary?: string;
+  vaultHotspotsSummary?: string;
+  vaultBlueprintsSummary?: string;
+  weakTargetSummary?: string;
+  driveBookUrl?: string;
+  driveBookLinks?: Array<{
+    label: string;
+    url: string;
+  }>;
+  documents: Array<{
+    fileName: string;
+    docCategory: string;
+    mimeType: string;
+    extractedText?: string;
+    inlineBase64?: string;
+  }>;
+  customFocusNotes?: string;
+}
+
+export interface GenerateFinalPaperResponse {
+  paper: GeneratedFinalExamPaper;
+  driveFetchStatus: 'none' | 'fetched' | 'fallback';
+  driveFetchNote?: string;
+}
+
+export function apiGenerateFinalExamPaper(
+  payload: GenerateFinalPaperPayload
+): Promise<GenerateFinalPaperResponse> {
+  return postJson<GenerateFinalPaperResponse>('/api/gemini/generate-final-paper', payload);
+}
+
 

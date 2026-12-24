@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Calendar,
+  Database,
   Download,
   FileUp,
   ListVideo,
@@ -30,6 +31,7 @@ interface ExamConfigModalProps {
   ) => void;
   onImportParsedSyllabus: (subjects: Subject[], blueprint: ExamBlueprint, examTitle: string) => void;
   onOpenPlaylistImporter: () => void;
+  onOpenBackupManager?: () => void;
   onLoadSample: () => void;
   onExportJson: () => void;
   onImportJson: (jsonText: string) => void;
@@ -44,6 +46,7 @@ export const ExamConfigModal: React.FC<ExamConfigModalProps> = ({
   onUpdateExamMeta,
   onImportParsedSyllabus,
   onOpenPlaylistImporter,
+  onOpenBackupManager,
   onLoadSample,
   onExportJson,
   onImportJson,
@@ -466,6 +469,16 @@ export const ExamConfigModal: React.FC<ExamConfigModalProps> = ({
               Export your complete subjects, chapters, notes, blueprint, revision queue, and mock history as a portable JSON file.
             </p>
             <div className="flex flex-wrap items-center gap-3">
+              {onOpenBackupManager && (
+                <button
+                  type="button"
+                  onClick={onOpenBackupManager}
+                  className="inline-flex items-center gap-2 rounded-lg border border-cyan-500/40 bg-cyan-500/12 px-4 py-2 text-xs font-semibold text-cyan-800 dark:text-cyan-300 hover:bg-cyan-500/20 transition-colors"
+                >
+                  <Database className="h-4 w-4 text-cyan-500" />
+                  Open Backup / Sync (Progress + Audios)
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onExportJson}

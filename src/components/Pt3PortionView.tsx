@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   Calendar,
+  CalendarPlus,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -26,9 +27,11 @@ import type {
   Subject,
 } from '../types';
 import {
+  addDaysISO,
   computePt3SnapshotKey,
   diffDaysISO,
   formatDisplayDate,
+  getPt4CompletionDeadlineISO,
   getTodayISO,
 } from '../utils/scheduler';
 import { formatQuestionSplitShort } from '../utils/blueprintEngine';
@@ -44,6 +47,7 @@ interface Pt3PortionViewProps {
     aiPlan: Pt3AiPlan
   ) => void;
   onToggleChapterComplete: (subjectId: string, chapterId: string) => void;
+  onMoveToToday?: (subjectId: string, chapterId: string) => void;
   onOpenLecture: (subject: Subject, chapter: Chapter) => void;
   onOpenDpp: (subject: Subject, chapter: Chapter) => void;
   onToast: (type: 'success' | 'error' | 'info' | 'warning', title: string, detail?: string) => void;
@@ -74,6 +78,7 @@ export const Pt3PortionView: React.FC<Pt3PortionViewProps> = ({
   onUpdatePt3ExamDate,
   onApplyPt3AiSchedule,
   onToggleChapterComplete,
+  onMoveToToday,
   onOpenLecture,
   onOpenDpp,
   onToast,
@@ -469,6 +474,24 @@ export const Pt3PortionView: React.FC<Pt3PortionViewProps> = ({
               <span className="font-mono tabular-nums">
                 {metrics.daysLeft} {metrics.daysLeft === 1 ? 'Day' : 'Days'} Left ({formatDisplayDate(state.pt3ExamDate)})
               </span>
+              {(() => {
+                const cutoff = getPt4CompletionDeadlineISO(state.pt3ExamDate, todayISO);
+                if (!cutoff || cutoff >= state.pt3ExamDate) return null;
+                const revStart = addDaysISO(cutoff, 1);
+                const revEnd = addDaysISO(state.pt3ExamDate, -1);
+                return (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-medium text-emerald-600 dark:text-emerald-400">
+                      Finish by {formatDisplayDate(cutoff)} (Revision Buffer:{' '}
+                      {revStart === revEnd
+                        ? formatDisplayDate(revStart)
+                        : `${formatDisplayDate(revStart)} – ${formatDisplayDate(revEnd)}`}
+                      )
+                    </span>
+                  </>
+                );
+              })()}
               <span aria-hidden="true">·</span>
               <span>Editable Anytime</span>
             </div>
@@ -917,24 +940,46 @@ export const Pt3PortionView: React.FC<Pt3PortionViewProps> = ({
                               </div>
                             </label>
 
-                            {selected && (
-                              <div className="flex items-center gap-1.5 shrink-0">
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {onMoveToToday && !isDone && (
                                 <button
                                   type="button"
-                                  onClick={() => onOpenLecture(activeSubject, ch)}
-                                  className="rounded-md px-2 py-1 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:bg-indigo-500/10 whitespace-nowrap"
+                                  disabled={ch.scheduledDate === todayISO}
+                                  onClick={() => onMoveToToday(activeSubject.id, ch.id)}
+                                  title={
+                                    ch.scheduledDate === todayISO
+                                      ? "Already in Today's Agenda"
+                                      : "Pull into Today's Agenda right now"
+                                  }
+                                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                                    ch.scheduledDate === todayISO
+                                      ? 'border-cyan-500/35 bg-cyan-500/12 text-cyan-700 dark:text-cyan-300 cursor-default'
+                                      : 'border-cyan-500/35 bg-cyan-500/8 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20'
+                                  }`}
                                 >
-                                  Study
+                                  <CalendarPlus className="h-3 w-3" />
+                                  {ch.scheduledDate === todayISO ? 'Today ✓' : 'Move to Today'}
                                 </button>
-                                <button
-                                  type="button"
-                                  onClick={() => onOpenDpp(activeSubject, ch)}
-                                  className="rounded-md px-2 py-1 text-[11px] font-semibold text-cyan-700 dark:text-cyan-400 hover:bg-cyan-500/10 whitespace-nowrap"
-                                >
-                                  DPP
-                                </button>
-                              </div>
-                            )}
+                              )}
+                              {selected && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenLecture(activeSubject, ch)}
+                                    className="rounded-md px-2 py-1 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:bg-indigo-500/10 whitespace-nowrap"
+                                  >
+                                    Study
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenDpp(activeSubject, ch)}
+                                    className="rounded-md px-2 py-1 text-[11px] font-semibold text-cyan-700 dark:text-cyan-400 hover:bg-cyan-500/10 whitespace-nowrap"
+                                  >
+                                    DPP
+                                  </button>
+                                </>
+                              )}
+                            </div>
                           </div>
                         );
                       })

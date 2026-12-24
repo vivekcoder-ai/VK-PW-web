@@ -4,6 +4,7 @@ import {
   ArrowRight,
   BookOpen,
   Calendar,
+  CalendarX2,
   Check,
   CheckCheck,
   CheckCircle2,
@@ -16,6 +17,7 @@ import {
   RotateCcw,
   SlidersHorizontal,
   Sparkles,
+  Target,
   Zap,
 } from 'lucide-react';
 import type { AppState, Chapter, ChapterStatus, NavTab, Subject } from '../types';
@@ -26,6 +28,8 @@ import {
   getAllPt3ChapterIds,
   getTodayISO,
   getTierInfo,
+  isMajorPercentageSubject,
+  sortAgendaWithPt4Priority,
 } from '../utils/scheduler';
 import { ChapterCheckbox } from './ChapterCheckbox';
 import { AiStrategyPanel } from './AiStrategyPanel';
@@ -41,6 +45,7 @@ interface DashboardViewProps {
   onOpenDpp: (subject: Subject, chapter: Chapter) => void;
   onToggleChapterComplete: (subjectId: string, chapterId: string) => void;
   onToggleNeedsRevision: (subjectId: string, chapterId: string) => void;
+  onRemoveFromToday?: (subjectId: string, chapterId: string, fromDateISO: string) => void;
   onOpenBulkManager: (preset?: BulkManagerPreset) => void;
   onApplyBulkStatusChanges: (statusById: Record<string, ChapterStatus>) => void;
   onOpenBlueprint: () => void;
@@ -81,6 +86,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onOpenDpp,
   onToggleChapterComplete,
   onToggleNeedsRevision,
+  onRemoveFromToday,
   onOpenBulkManager,
   onApplyBulkStatusChanges,
   onOpenBlueprint,
@@ -120,9 +126,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const completedCount = analysis.completed;
   const remainingCount = totalChapters - completedCount;
 
-  const todayFreshClasses = allChapterEntries.filter(
-    (e) => e.chapter.scheduledDate === todayISO && e.chapter.status === 'Pending'
+  const pt3Ids = getAllPt3ChapterIds(state.pt3Portion);
+  const pt3Total = pt3Ids.size;
+  const pt3Done = allChapterEntries.filter(
+    (e) => pt3Ids.has(e.chapter.id) && e.chapter.status === 'Completed'
+  ).length;
+  const pt3Pending = Math.max(0, pt3Total - pt3Done);
+  const pt3ReadinessPct = pt3Total > 0 ? Math.round((pt3Done / pt3Total) * 100) : 0;
+
+  const todayFreshClasses = sortAgendaWithPt4Priority(
+    allChapterEntries.filter(
+      (e) => e.chapter.scheduledDate === todayISO && e.chapter.status === 'Pending'
+    ),
+    pt3Ids
   );
+  const todayPt4Count = todayFreshClasses.filter((e) => pt3Ids.has(e.chapter.id)).length;
   const hyRevisionEntries = allChapterEntries
     .filter((e) => e.chapter.status === 'Needs Revision')
     .sort((a, b) => {
@@ -136,8 +154,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   const activeRevision = state.revisionQueue.filter((r) => !r.resolved);
 
+  const majorSubjectCount = state.subjects.filter((s) => isMajorPercentageSubject(s)).length;
+  const gradeOnlySubjectCount = Math.max(0, state.subjects.length - majorSubjectCount);
+  // Mastery percentage tracks the 6 Major percentage-counting subjects (Maths, Science, SST, English, Hindi, Sanskrit)
   const completionPct =
-    totalChapters > 0 ? Math.round((completedCount / totalChapters) * 100) : 0;
+    analysis.majorTotal > 0
+      ? analysis.majorCompletionPct
+      : totalChapters > 0
+        ? Math.round((completedCount / totalChapters) * 100)
+        : 0;
 
   const currentSnapshotKey = computeAnalysisSnapshotKey(
     state.subjects,
@@ -162,7 +187,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
               <span>DAV Class VII Mission</span>
               <span aria-hidden="true">·</span>
-              <span>{state.subjects.length} Subjects Active</span>
+              <span>
+                {majorSubjectCount} Major (% Score)
+                {gradeOnlySubjectCount > 0 ? ` · ${gradeOnlySubjectCount} Grade/Oral` : ''}
+              </span>
               <span aria-hidden="true">·</span>
               <button
                 type="button"
@@ -172,6 +200,25 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <Calendar className="h-3 w-3" />
                 Edit Dates
               </button>
+              {(() => {
+                const paperIds = new Set<string>();
+                (state.generatedPaperHistory || []).forEach((p) => paperIds.add(p.id));
+                Object.values(state.generatedFinalPapers || {}).forEach((p) => paperIds.add(p.id));
+                if (paperIds.size === 0) return null;
+                return (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('paper-gen')}
+                      className="inline-flex items-center gap-1 font-semibold text-cyan-600 dark:text-cyan-400 hover:underline"
+                    >
+                      <FileCheck2 className="h-3 w-3" />
+                      My Exam Papers ({paperIds.size})
+                    </button>
+                  </>
+                );
+              })()}
             </div>
             <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-slate-50 [text-wrap:balance]">
               {state.examTitle}
@@ -218,20 +265,42 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     </span>
                   </div>
                 </div>
-                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                  {(() => {
-                    const pt3Ids = getAllPt3ChapterIds(state.pt3Portion);
-                    const pt3Done = allChapterEntries.filter(
-                      (e) => pt3Ids.has(e.chapter.id) && e.chapter.status === 'Completed'
-                    ).length;
-                    return (
-                      <span>
-                        {pt3Ids.size > 0
-                          ? `${pt3Done}/${pt3Ids.size} PT-4 chapters done`
-                          : 'Add partial or full PT-4 chapters anytime'}
+                {pt3Total > 0 && (
+                  <div className="space-y-1.5 pt-0.5 max-w-xs">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-semibold text-cyan-700 dark:text-cyan-300">
+                        PT-4 Readiness
                       </span>
-                    );
-                  })()}
+                      <span className="font-mono tabular-nums font-bold text-slate-800 dark:text-slate-100">
+                        {pt3ReadinessPct}%{' '}
+                        <span className="font-normal text-slate-500 dark:text-slate-400">
+                          ({pt3Done}/{pt3Total})
+                        </span>
+                      </span>
+                    </div>
+                    <div
+                      className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800"
+                      role="progressbar"
+                      aria-valuenow={pt3ReadinessPct}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-label="PT-4 Readiness Progress"
+                    >
+                      <div
+                        className="h-full rounded-full bg-gradient-to-r from-cyan-500 to-indigo-500 transition-all duration-500"
+                        style={{ width: `${pt3ReadinessPct}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                  <span>
+                    {pt3Total > 0
+                      ? pt3Pending > 0
+                        ? `${pt3Pending} PT-4 ${pt3Pending === 1 ? 'chapter' : 'chapters'} prioritized first`
+                        : 'All PT-4 chapters completed!'
+                      : 'Add partial or full PT-4 chapters anytime'}
+                  </span>
                   <span aria-hidden="true">·</span>
                   <button
                     type="button"
@@ -284,15 +353,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   </div>
                 </div>
                 <p className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-                  Phase 1 pace:{' '}
+                  Major 6 pace:{' '}
                   <span className="font-semibold text-slate-800 dark:text-slate-200">
-                    {analysis.freshDailyPace} fresh ch/day
+                    {analysis.majorFreshDailyPace} ch/day
                   </span>{' '}
                   across {analysis.studyDaysToGoal} study days
-                  {analysis.needsRevision > 0 && (
+                  {analysis.majorNeedsRevision > 0 && (
                     <span className="text-violet-600 dark:text-violet-400">
                       {' '}
-                      · {analysis.needsRevision} in Final Revision Queue
+                      · {analysis.majorNeedsRevision} in Final Revision Queue
                     </span>
                   )}
                 </p>
@@ -377,14 +446,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <span className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-slate-50">
                   {completionPct}%
                 </span>
-                <span className="text-[11px] text-slate-500 dark:text-slate-400">Syllabus</span>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">Major 6</span>
               </div>
             </div>
             <div className="space-y-1.5 text-xs">
-              <p className="font-semibold text-slate-900 dark:text-slate-100">Overall Mastery</p>
-              <p className="font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                {completedCount} / {totalChapters} chapters done
+              <p className="font-semibold text-slate-900 dark:text-slate-100">
+                Major 6 Mastery (% Score)
               </p>
+              <p className="font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                {analysis.majorCompleted} / {analysis.majorTotal} major chapters done
+              </p>
+              {analysis.gradeOnlyTotal > 0 && (
+                <p className="font-mono tabular-nums text-[11px] text-slate-500 dark:text-slate-400">
+                  +{analysis.gradeOnlyCompleted}/{analysis.gradeOnlyTotal} Grade/Oral (non-%)
+                </p>
+              )}
               <button
                 type="button"
                 onClick={onRebalanceSchedule}
@@ -473,7 +549,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             {todayFreshClasses.length}
           </p>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            Phase 1 · {formatDisplayDate(todayISO)}
+            {todayPt4Count > 0 ? (
+              <span className="font-semibold text-cyan-600 dark:text-cyan-400">
+                {todayPt4Count} PT-4 Priority · {formatDisplayDate(todayISO)}
+              </span>
+            ) : (
+              <>Phase 1 · {formatDisplayDate(todayISO)}</>
+            )}
           </p>
         </button>
 
@@ -654,42 +736,63 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 </div>
               ) : (
                 <div className="divide-y divide-slate-200 dark:divide-slate-800">
-                  {todayFreshClasses.map(({ subject, chapter }) => (
-                    <div
-                      key={chapter.id}
-                      className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:px-6 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors"
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                        <ChapterCheckbox
-                          checked={chapter.status === 'Completed'}
-                          chapterTitle={chapter.title}
-                          onToggle={() => onToggleChapterComplete(subject.id, chapter.id)}
-                        />
-                        <button
-                          type="button"
-                          onClick={() => onOpenLecture(subject, chapter)}
-                          className="min-w-0 flex-1 text-left space-y-1"
-                        >
-                          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                            <span
-                              className="inline-block h-2.5 w-2.5 rounded-sm shrink-0"
-                              style={{ backgroundColor: subject.color }}
-                              aria-hidden="true"
-                            />
-                            <span className="font-medium text-slate-700 dark:text-slate-300">
-                              {subject.name}
-                            </span>
-                            <span aria-hidden="true">·</span>
-                            <span>{getTierInfo(subject.tier).shortLabel}</span>
-                            <span aria-hidden="true">·</span>
-                            <span className="font-mono tabular-nums">{chapter.marksWeightage}M</span>
-                          </div>
-                          <p className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
-                            {chapter.title}
-                          </p>
-                        </button>
-                      </div>
+                  {todayFreshClasses.map(({ subject, chapter }) => {
+                    const isPt4Priority = pt3Ids.has(chapter.id);
+                    return (
+                      <div
+                        key={chapter.id}
+                        className={`flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:px-6 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors ${
+                          isPt4Priority ? 'border-l-2 border-l-cyan-500/75 bg-cyan-500/[0.03]' : ''
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                          <ChapterCheckbox
+                            checked={chapter.status === 'Completed'}
+                            chapterTitle={chapter.title}
+                            onToggle={() => onToggleChapterComplete(subject.id, chapter.id)}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => onOpenLecture(subject, chapter)}
+                            className="min-w-0 flex-1 text-left space-y-1"
+                          >
+                            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                              <span
+                                className="inline-block h-2.5 w-2.5 rounded-sm shrink-0"
+                                style={{ backgroundColor: subject.color }}
+                                aria-hidden="true"
+                              />
+                              <span className="font-medium text-slate-700 dark:text-slate-300">
+                                {subject.name}
+                              </span>
+                              {isPt4Priority && (
+                                <span className="inline-flex items-center gap-1 rounded-md border border-cyan-500/35 bg-cyan-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-700 dark:text-cyan-300">
+                                  <Target className="h-2.5 w-2.5" />
+                                  PT-4 Priority
+                                </span>
+                              )}
+                              <span aria-hidden="true">·</span>
+                              <span>{getTierInfo(subject.tier).shortLabel}</span>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono tabular-nums">{chapter.marksWeightage}M</span>
+                            </div>
+                            <p className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
+                              {chapter.title}
+                            </p>
+                          </button>
+                        </div>
                       <div className="flex items-center gap-2 pl-12 sm:pl-0 shrink-0">
+                        {onRemoveFromToday && (
+                          <button
+                            type="button"
+                            onClick={() => onRemoveFromToday(subject.id, chapter.id, todayISO)}
+                            title="Remove from Today and auto-shift to next free day (keeps Today lighter)"
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-300 whitespace-nowrap transition-colors"
+                          >
+                            <CalendarX2 className="h-3.5 w-3.5" />
+                            Remove
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => onToggleNeedsRevision(subject.id, chapter.id)}
@@ -708,8 +811,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                           Lecture Room
                         </button>
                       </div>
-                    </div>
-                  ))}
+                      </div>
+                    );
+                  })}
                 </div>
               )
             ) : hyRevisionEntries.length === 0 ? (
@@ -884,6 +988,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                                 <span className="font-medium text-slate-700 dark:text-slate-300">
                                   {subject.name}
                                 </span>
+                                {pt3Ids.has(chapter.id) && (
+                                  <span className="inline-flex items-center gap-1 rounded-md border border-cyan-500/35 bg-cyan-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-700 dark:text-cyan-300">
+                                    <Target className="h-2.5 w-2.5" />
+                                    PT-4 Priority
+                                  </span>
+                                )}
                                 <span aria-hidden="true">·</span>
                                 <span className="font-mono tabular-nums">{chapter.marksWeightage}M</span>
                                 <span aria-hidden="true">·</span>
@@ -966,6 +1076,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   const done = sub.chapters.filter((c) => c.status === 'Completed').length;
                   const hyRev = sub.chapters.filter((c) => c.status === 'Needs Revision').length;
                   const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+                  const isMajor = isMajorPercentageSubject(sub);
                   return (
                     <div key={sub.id} className="space-y-1.5">
                       <div className="flex items-center justify-between text-xs">
@@ -978,9 +1089,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                           <span className="font-semibold text-slate-800 dark:text-slate-200 truncate">
                             {sub.name}
                           </span>
-                          <span className="text-slate-400 dark:text-slate-500 shrink-0">
-                            {getTierInfo(sub.tier).shortLabel}
-                          </span>
+                          {isMajor ? (
+                            <span className="text-[10px] font-semibold text-cyan-700 dark:text-cyan-400 shrink-0">
+                              Major · %
+                            </span>
+                          ) : (
+                            <span className="text-[10px] font-medium text-slate-400 dark:text-slate-500 shrink-0">
+                              Grade / Oral Only
+                            </span>
+                          )}
                         </div>
                         <span className="font-mono tabular-nums text-slate-600 dark:text-slate-400 shrink-0">
                           {done}/{total} · {pct}%

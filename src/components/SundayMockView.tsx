@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Award,
   CheckCircle2,
@@ -20,6 +20,16 @@ import type {
 } from '../types';
 import { apiGenerateMockTest, apiGradeAssessment } from '../utils/api';
 import { formatDisplayDate, getTodayISO } from '../utils/scheduler';
+import {
+  getCompactRepoTextSnippets,
+  listAllExamRepoCounts,
+  subscribeEcosystemRepoUpdated,
+  type SubjectRepoCount,
+} from '../utils/examPaperStorage';
+import {
+  buildMockUnifiedContext,
+  isChapterWeakOrHard,
+} from '../utils/unifiedEcosystem';
 
 interface SundayMockViewProps {
   state: AppState;
@@ -62,6 +72,28 @@ export const SundayMockView: React.FC<SundayMockViewProps> = ({
         entry.chapter.status === 'Completed' || entry.chapter.status === 'Needs Revision'
     )
     .map((entry) => entry.chapter.id);
+  const weakAndBacklogIds = allChapters
+    .filter((entry) => isChapterWeakOrHard(entry.chapter))
+    .map((entry) => entry.chapter.id);
+
+  const [repoCounts, setRepoCounts] = useState<Record<string, SubjectRepoCount>>({});
+
+  useEffect(() => {
+    let active = true;
+    const loadCounts = () => {
+      listAllExamRepoCounts()
+        .then((counts) => {
+          if (active) setRepoCounts(counts);
+        })
+        .catch(() => {});
+    };
+    loadCounts();
+    const unsub = subscribeEcosystemRepoUpdated(loadCounts);
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, []);
 
   const [selectedChapterIds, setSelectedChapterIds] = useState<string[]>(() =>
     completedAndRevisionIds.length > 0
@@ -69,9 +101,46 @@ export const SundayMockView: React.FC<SundayMockViewProps> = ({
       : allChapters.slice(0, 4).map((e) => e.chapter.id)
   );
 
+  const selectedEntries = useMemo(
+    () => allChapters.filter((e) => selectedChapterIds.includes(e.chapter.id)),
+    [allChapters, selectedChapterIds]
+  );
+
+  const unifiedMockPreview = useMemo(
+    () => buildMockUnifiedContext(state, selectedEntries),
+    [state, selectedEntries]
+  );
+
+  const selectedRepoDocsCount = useMemo(() => {
+    const subIds = new Set(selectedEntries.map((e) => e.subject.id));
+    let count = 0;
+    subIds.forEach((sid) => {
+      count += repoCounts[sid]?.count || 0;
+    });
+    return count;
+  }, [selectedEntries, repoCounts]);
+
   const [phase, setPhase] = useState<MockPhase>('lobby');
+  const [mockPreset, setMockPreset] = useState<'annual-70' | 'pt4-40' | 'custom'>('annual-70');
+  const [customMockMarks, setCustomMockMarks] = useState<number>(70);
   const [generating, setGenerating] = useState(false);
   const [grading, setGrading] = useState(false);
+
+  const resolvedMockMarks = useMemo(() => {
+    if (mockPreset === 'pt4-40') return 40;
+    if (mockPreset === 'custom') {
+      return Math.max(20, Math.min(100, Math.round(Number(customMockMarks) || 70)));
+    }
+    return state.blueprint?.totalMarks > 0 && state.blueprint.totalMarks <= 100
+      ? state.blueprint.totalMarks
+      : 70;
+  }, [mockPreset, customMockMarks, state.blueprint?.totalMarks]);
+
+  const resolvedMockPatternLabel = useMemo(() => {
+    if (mockPreset === 'pt4-40') return '40-Mark DAV PT-4 Pattern (Bihar Zone)';
+    if (mockPreset === 'custom') return `${resolvedMockMarks}-Mark Custom DAV Pattern`;
+    return `${resolvedMockMarks}-Mark DAV Bihar Zone Annual Pattern`;
+  }, [mockPreset, resolvedMockMarks]);
 
   const [mockTitle, setMockTitle] = useState('');
   const [questions, setQuestions] = useState<AssessmentQuestion[]>([]);
@@ -137,16 +206,43 @@ export const SundayMockView: React.FC<SundayMockViewProps> = ({
 
     setGenerating(true);
     autoSubmitRef.current = false;
+    let repoSnippets: Array<{
+      subjectName: string;
+      fileName: string;
+      docCategory: string;
+      excerpt: string;
+    }> = [];
     try {
+      const unified = buildMockUnifiedContext(state, chosen);
+      const uniqueSubIds = Array.from(new Set(chosen.map((e) => e.subject.id)));
+      const snippets = await getCompactRepoTextSnippets(uniqueSubIds, 12000).catch(() => []);
+      repoSnippets = snippets.map((s) => ({
+        subjectName: s.subjectName,
+        fileName: s.fileName,
+        docCategory: s.docCategory,
+        excerpt: s.excerpt,
+      }));
+
       const res = await apiGenerateMockTest({
         examName: state.examTitle,
         chapters: chosen.map((e) => ({
           subjectName: e.subject.name,
           chapterTitle: e.chapter.title,
           marksWeightage: e.chapter.marksWeightage,
+          status: e.chapter.status,
+          isHard: Boolean(e.chapter.isHard),
           notes: e.chapter.notes,
         })),
         blueprint: state.blueprint,
+        targetMarks: resolvedMockMarks,
+        durationMinutes: resolvedMockMarks <= 45 ? 45 : 60,
+        examPatternLabel: resolvedMockPatternLabel,
+        vaultContextSummary: unified.vaultContextSummary || undefined,
+        weakTargetsSummary: unified.weakTargetsSummary || undefined,
+        linkedBookSummary: unified.linkedBookSummary || undefined,
+        driveBookLinks:
+          unified.driveBookLinks.length > 0 ? unified.driveBookLinks : undefined,
+        repoExtracts: repoSnippets.length > 0 ? repoSnippets : undefined,
       });
 
       const qs = res.questions || [];
@@ -165,7 +261,11 @@ export const SundayMockView: React.FC<SundayMockViewProps> = ({
       setGradedResult(null);
       setConfirmSubmit(false);
       setPhase('exam');
-      onToast('success', 'AITS Sunday Mock Test Started', `${qs.length} blueprint-strict questions loaded.`);
+      onToast(
+        'success',
+        'AITS Sunday Mock Test Started',
+        `${qs.length} questions synced with Vault hotspots, repo extracts & live weak targets.`
+      );
     } catch (err) {
       onToast(
         'error',
@@ -173,6 +273,7 @@ export const SundayMockView: React.FC<SundayMockViewProps> = ({
         err instanceof Error ? err.message : 'Unable to create Sunday Mock Test.'
       );
     } finally {
+      repoSnippets.length = 0;
       setGenerating(false);
     }
   };
@@ -251,7 +352,7 @@ export const SundayMockView: React.FC<SundayMockViewProps> = ({
               Sunday Mock Test (AITS Style)
             </h1>
             <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-              20-question mixed examination strictly obeying your DAV Exam Blueprint with timer, palette navigator, and AI grading.
+              20-question authentic DAV Class VII Bihar Zone mock test calibrated to your Paper Vault blueprint ({resolvedMockMarks}M pattern) with timer, palette navigator, and AI grading.
             </p>
           </div>
           <button
@@ -260,7 +361,7 @@ export const SundayMockView: React.FC<SundayMockViewProps> = ({
             className="inline-flex items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#111827] px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap self-start sm:self-auto"
           >
             <SlidersHorizontal className="h-3.5 w-3.5 text-cyan-500" />
-            Blueprint Rules ({state.blueprint.sections.length} Sections)
+            Blueprint Rules ({state.blueprint.totalMarks}M · {state.blueprint.sections.length} Sections)
           </button>
         </div>
 
@@ -302,6 +403,18 @@ export const SundayMockView: React.FC<SundayMockViewProps> = ({
                 >
                   Completed + HY ({completedAndRevisionIds.length})
                 </button>
+                {weakAndBacklogIds.length > 0 && (
+                  <>
+                    <span className="text-slate-400">·</span>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedChapterIds(weakAndBacklogIds)}
+                      className="font-semibold text-rose-600 dark:text-rose-400 hover:underline whitespace-nowrap"
+                    >
+                      Weak + Backlog ({weakAndBacklogIds.length})
+                    </button>
+                  </>
+                )}
                 <span className="text-slate-400">·</span>
                 <button
                   type="button"
@@ -342,6 +455,7 @@ export const SundayMockView: React.FC<SundayMockViewProps> = ({
                             {chapter.status === 'Needs Revision'
                               ? 'Needs Revision (HY)'
                               : chapter.status}
+                            {chapter.isHard ? ' · Hard' : ''}
                           </p>
                         </div>
                       </div>
@@ -356,28 +470,71 @@ export const SundayMockView: React.FC<SundayMockViewProps> = ({
               </div>
             )}
 
-            <div className="flex flex-wrap items-center justify-between gap-4 border-t border-slate-200 dark:border-slate-800 pt-4">
-              <div className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-                {selectedChapterIds.length} chapters selected · 20 Mixed Questions
-              </div>
-              <button
-                type="button"
-                disabled={generating || selectedChapterIds.length === 0}
-                onClick={() => void handleStartMockTest()}
-                className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-5 py-2.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-60 transition-colors"
-              >
-                {generating ? (
-                  <>
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                    Generating 20-Q AITS Paper...
-                  </>
-                ) : (
-                  <>
-                    <Play className="h-4 w-4 fill-current" />
-                    Launch Sunday Mock Test
-                  </>
+            <div className="space-y-3 border-t border-slate-200 dark:border-slate-800 pt-4">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <label className="text-xs font-medium text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                  DAV Mock Pattern:
+                </label>
+                <select
+                  value={mockPreset}
+                  onChange={(e) =>
+                    setMockPreset(e.target.value as 'annual-70' | 'pt4-40' | 'custom')
+                  }
+                  className="rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100 focus:border-cyan-500 focus:outline-none"
+                >
+                  <option value="annual-70">
+                    {state.blueprint?.totalMarks || 70} Marks — DAV Bihar Zone Annual Blueprint
+                  </option>
+                  <option value="pt4-40">40 Marks — PT-4 Unit Exam Pattern</option>
+                  <option value="custom">Custom Marks</option>
+                </select>
+                {mockPreset === 'custom' && (
+                  <input
+                    type="number"
+                    min={20}
+                    max={100}
+                    step={5}
+                    value={customMockMarks}
+                    onChange={(e) => setCustomMockMarks(Number(e.target.value))}
+                    aria-label="Custom mock marks"
+                    className="w-20 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-2.5 py-1.5 font-mono tabular-nums text-xs font-bold text-slate-900 dark:text-slate-100 focus:border-cyan-500 focus:outline-none"
+                  />
                 )}
-              </button>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div className="space-y-0.5 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                  <div>
+                    {selectedChapterIds.length} chapters selected · 20 Mixed Qs ({resolvedMockMarks}M Pattern)
+                  </div>
+                  <div className="text-[11px] text-cyan-700 dark:text-cyan-400">
+                    Synced · {unifiedMockPreview.vaultHotspotCount} Vault hotspots ·{' '}
+                    {unifiedMockPreview.weakTargetCount} Weak/Backlog targets
+                    {unifiedMockPreview.linkedBookCount > 0
+                      ? ` · ${unifiedMockPreview.linkedBookCount} Drive books`
+                      : ''}{' '}
+                    · {selectedRepoDocsCount} Repo docs
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={generating || selectedChapterIds.length === 0}
+                  onClick={() => void handleStartMockTest()}
+                  className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-5 py-2.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-60 transition-colors"
+                >
+                  {generating ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      Generating {resolvedMockMarks}M DAV Mock...
+                    </>
+                  ) : (
+                    <>
+                      <Play className="h-4 w-4 fill-current" />
+                      Launch {resolvedMockMarks}M Sunday Mock Test
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
           </section>
 

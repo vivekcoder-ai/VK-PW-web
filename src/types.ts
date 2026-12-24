@@ -1,4 +1,4 @@
-export type NavTab = 'dashboard' | 'today' | 'pt3' | 'subjects' | 'vault' | 'backlog' | 'mock';
+export type NavTab = 'dashboard' | 'today' | 'pt3' | 'subjects' | 'vault' | 'paper-gen' | 'backlog' | 'mock';
 
 export type WeightageTier = 1 | 2 | 3;
 
@@ -82,6 +82,7 @@ export interface Chapter {
   notes: string;
   scheduledDate: string; // YYYY-MM-DD
   completedAt?: string;
+  isHard?: boolean;
   dppSummary?: DppAttemptSummary;
   blueprintAnalysis?: ChapterBlueprintAnalysis;
 }
@@ -327,6 +328,62 @@ export interface Pt3PortionState {
   aiPlan?: Pt3AiPlan | null;
 }
 
+export type ExamPaperDocCategory =
+  | 'book'
+  | 'pt1'
+  | 'half-yearly'
+  | 'pt3'
+  | 'pt4'
+  | 'annual-pyq'
+  | 'sample';
+
+export interface GeneratedFinalPaperQuestion {
+  qNo: string;
+  questionType: string;
+  marks: number;
+  chapterRef: string;
+  passage?: string;
+  questionText: string;
+  options?: string[];
+  internalChoiceText?: string;
+  answerKey: string;
+  markingSteps?: string;
+}
+
+export interface GeneratedFinalPaperSection {
+  sectionCode: string;
+  title: string;
+  instructions: string;
+  totalMarks: number;
+  questions: GeneratedFinalPaperQuestion[];
+}
+
+export interface GeneratedFinalExamPaper {
+  id: string;
+  subjectId: string;
+  subjectName: string;
+  title: string;
+  examSession: string;
+  totalMarks: number;
+  durationMinutes: number;
+  generalInstructions: string[];
+  patternAnalysisSummary: string;
+  chapterWeightageBreakdown: Array<{
+    chapter: string;
+    marks: number;
+    rationale: string;
+  }>;
+  sections: GeneratedFinalPaperSection[];
+  sourceDocNames: string[];
+  generatedAt: string;
+}
+
+export interface SubjectBookLink {
+  id: string;
+  label: string; // e.g., "Literature / Reader", "Practice / Grammar", "Gyan Sagar", "Abhyas Sagar"
+  url: string;
+}
+
 export interface AppState {
   version: number;
   theme: 'dark' | 'light';
@@ -342,8 +399,13 @@ export interface AppState {
   blueprintUploads?: BlueprintUploadRecord[];
   pt3Portion?: Pt3PortionState;
   aiStudyAnalysis?: AiStudyAnalysis | null;
+  subjectBookLinks?: Record<string, SubjectBookLink[]>;
+  generatedFinalPapers?: Record<string, GeneratedFinalExamPaper>;
+  generatedPaperHistory?: GeneratedFinalExamPaper[];
   finalExamFiltered?: boolean;
   maths14Synced?: boolean;
+  pt4RevisionBufferApplied?: boolean;
+  major6PriorityApplied?: boolean;
 }
 
 export interface ToastMessage {

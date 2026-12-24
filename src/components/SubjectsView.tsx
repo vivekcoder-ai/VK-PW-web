@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  CalendarPlus,
   Check,
   CheckCheck,
   CheckCircle2,
@@ -35,9 +36,11 @@ import {
 } from '../utils/media';
 import {
   formatDisplayDate,
+  getAllPt3ChapterIds,
   getTierInfo,
   getTodayISO,
   isLikelyHyChapter,
+  isMajorPercentageSubject,
 } from '../utils/scheduler';
 import { ChapterCheckbox } from './ChapterCheckbox';
 import type { BulkManagerPreset } from './BulkChecklistModal';
@@ -52,6 +55,8 @@ interface SubjectsViewProps {
   onDeleteChapter: (subjectId: string, chapterId: string) => void;
   onToggleChapterComplete: (subjectId: string, chapterId: string) => void;
   onToggleNeedsRevision: (subjectId: string, chapterId: string) => void;
+  onToggleChapterHard?: (subjectId: string, chapterId: string) => void;
+  onMoveToToday?: (subjectId: string, chapterId: string) => void;
   onOpenBulkManager: (preset?: BulkManagerPreset) => void;
   onApplyBulkStatusChanges: (statusById: Record<string, ChapterStatus>) => void;
   onOpenLecture: (subject: Subject, chapter: Chapter) => void;
@@ -74,6 +79,8 @@ export const SubjectsView: React.FC<SubjectsViewProps> = ({
   onDeleteChapter,
   onToggleChapterComplete,
   onToggleNeedsRevision,
+  onToggleChapterHard,
+  onMoveToToday,
   onOpenBulkManager,
   onApplyBulkStatusChanges,
   onOpenLecture,
@@ -221,6 +228,9 @@ export const SubjectsView: React.FC<SubjectsViewProps> = ({
     setBulkText('');
     setShowBulkBox(false);
   };
+
+  const todayISO = getTodayISO();
+  const pt4ChapterIds = getAllPt3ChapterIds(state.pt3Portion);
 
   const subjectHyChapters = (activeSubject?.chapters || []).filter((ch) =>
     isLikelyHyChapter(ch)
@@ -433,7 +443,16 @@ export const SubjectsView: React.FC<SubjectsViewProps> = ({
                           </h3>
                         </div>
                         <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                          {tierInfo.shortLabel} · {sub.totalMarks}M · {tierInfo.weeklyCadence}
+                          {isMajorPercentageSubject(sub) ? (
+                            <span className="font-semibold text-cyan-700 dark:text-cyan-400">
+                              Major · % Score
+                            </span>
+                          ) : (
+                            <span className="font-medium text-slate-400 dark:text-slate-500">
+                              Grade / Oral Only
+                            </span>
+                          )}{' '}
+                          · {sub.totalMarks}M · {tierInfo.shortLabel}
                         </p>
                       </div>
 
@@ -514,7 +533,10 @@ export const SubjectsView: React.FC<SubjectsViewProps> = ({
                       </h2>
                     </div>
                     <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                      {getTierInfo(activeSubject.tier).label} · {activeSubject.totalMarks} Total Marks ·{' '}
+                      {isMajorPercentageSubject(activeSubject)
+                        ? 'Major Subject (Counts in % Score)'
+                        : 'Grade / Oral Only (Does not affect %)'}{' '}
+                      · {getTierInfo(activeSubject.tier).label} · {activeSubject.totalMarks} Total Marks ·{' '}
                       {activeSubject.chapters.length} Chapters
                     </p>
                   </div>
@@ -912,6 +934,19 @@ export const SubjectsView: React.FC<SubjectsViewProps> = ({
                                   </span>
                                 </>
                               )}
+                              {pt4ChapterIds.has(ch.id) && (
+                                <span className="inline-flex items-center rounded-md border border-cyan-500/35 bg-cyan-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-700 dark:text-cyan-300">
+                                  PT-4 Priority
+                                </span>
+                              )}
+                              {ch.isHard && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="font-semibold text-rose-600 dark:text-rose-400">
+                                    Hard
+                                  </span>
+                                </>
+                              )}
                             </div>
 
                             <h3
@@ -999,6 +1034,44 @@ export const SubjectsView: React.FC<SubjectsViewProps> = ({
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2 pl-12 sm:pl-0 shrink-0">
+                          {onMoveToToday && ch.status !== 'Completed' && (
+                            <button
+                              type="button"
+                              disabled={ch.scheduledDate === todayISO}
+                              onClick={() => onMoveToToday(activeSubject.id, ch.id)}
+                              title={
+                                ch.scheduledDate === todayISO
+                                  ? "Already in Today's Agenda"
+                                  : "Pull this chapter into Today's Agenda immediately"
+                              }
+                              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                                ch.scheduledDate === todayISO
+                                  ? 'border-cyan-500/40 bg-cyan-500/12 text-cyan-700 dark:text-cyan-300 cursor-default'
+                                  : 'border-cyan-500/40 bg-cyan-500/8 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20'
+                              }`}
+                            >
+                              <CalendarPlus className="h-3.5 w-3.5" />
+                              {ch.scheduledDate === todayISO ? 'Today ✓' : 'Move to Today'}
+                            </button>
+                          )}
+                          {onToggleChapterHard && (
+                            <button
+                              type="button"
+                              onClick={() => onToggleChapterHard(activeSubject.id, ch.id)}
+                              title={
+                                ch.isHard
+                                  ? 'Remove Hard tag'
+                                  : 'Flag as Hard — targets extra practice in Mock Test, Paper Generator & AI Assistant'
+                              }
+                              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                                ch.isHard
+                                  ? 'border-rose-500/50 bg-rose-500/15 text-rose-700 dark:text-rose-300 hover:bg-rose-500/25'
+                                  : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-700 dark:hover:text-rose-300'
+                              }`}
+                            >
+                              {ch.isHard ? 'Hard ✓' : 'Hard'}
+                            </button>
+                          )}
                           {ch.status !== 'Completed' && (
                             <button
                               type="button"

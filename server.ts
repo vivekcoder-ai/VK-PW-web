@@ -3,12 +3,14 @@ import express from 'express';
 import type { Request, Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const MODEL_NAME = 'gemini-4-hydrogen';
+const FAST_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+let primaryModelCooldownUntil = 0;
 
 function getAiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -82,6 +84,102 @@ function sendGeminiError(res: Response, err: unknown, fallbackMessage: string): 
   res.status(statusCode).json({ error: friendly });
 }
 
+function isRetryableModelError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const status = 'status' in err ? Number((err as { status?: number }).status) : 0;
+  const msg = err instanceof Error ? err.message : String(err);
+  if (status === 429 || status === 503 || status === 500 || status === 504) return true;
+  if (/UNAVAILABLE|high demand|RESOURCE_EXHAUSTED|quota|timed out|timeout|ETIMEDOUT/i.test(msg)) {
+    return true;
+  }
+  return false;
+}
+
+async function raceWithTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(Object.assign(new Error(`${label} timed out after ${Math.round(timeoutMs / 1000)}s`), { status: 504 }));
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([promise, timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Calls MODEL_NAME (gemini-4-hydrogen with ThinkingLevel.LOW for fast latency),
+ * and automatically fails over to FAST_FALLBACK_MODEL (gemini-3.5-flash-lite)
+ * whenever the primary model hits 503 high demand, 429 rate-limit, or exceeds primaryTimeoutMs.
+ */
+async function generateContentResilient(
+  ai: GoogleGenAI,
+  params: {
+    contents: unknown;
+    config?: Record<string, unknown>;
+    primaryTimeoutMs?: number;
+    fallbackTimeoutMs?: number;
+    forceFallback?: boolean;
+  }
+) {
+  const {
+    contents,
+    config = {},
+    primaryTimeoutMs = 20000,
+    fallbackTimeoutMs = 60000,
+    forceFallback = false,
+  } = params;
+
+  const usePrimary = !forceFallback && Date.now() >= primaryModelCooldownUntil;
+
+  if (usePrimary) {
+    try {
+      const primaryConfig = {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        ...config,
+      };
+      return await raceWithTimeout(
+        ai.models.generateContent({
+          model: MODEL_NAME,
+          contents: contents as never,
+          config: primaryConfig as never,
+        }),
+        primaryTimeoutMs,
+        MODEL_NAME
+      );
+    } catch (primaryErr) {
+      if (!isRetryableModelError(primaryErr)) {
+        throw primaryErr;
+      }
+      // Put primary on 90s cooldown so rapid requests go straight to the fast fallback
+      primaryModelCooldownUntil = Date.now() + 90_000;
+      console.warn(
+        `[Gemini Failover] ${MODEL_NAME} unavailable/slow (${primaryErr instanceof Error ? primaryErr.message : String(primaryErr)}), switching to ${FAST_FALLBACK_MODEL}.`
+      );
+    }
+  }
+
+  // Strip thinkingConfig for flash-lite (defaults to MINIMAL)
+  const fallbackConfig = { ...config };
+  delete fallbackConfig.thinkingConfig;
+
+  return await withRetry(
+    () =>
+      raceWithTimeout(
+        ai.models.generateContent({
+          model: FAST_FALLBACK_MODEL,
+          contents: contents as never,
+          config: fallbackConfig as never,
+        }),
+        fallbackTimeoutMs,
+        FAST_FALLBACK_MODEL
+      ),
+    1
+  );
+}
+
 function parseJsonSafe<T>(rawText: string | undefined, fallbackError: string): T {
   const cleaned = (rawText ?? '')
     .trim()
@@ -91,7 +189,22 @@ function parseJsonSafe<T>(rawText: string | undefined, fallbackError: string): T
   if (!cleaned) {
     throw new Error(fallbackError);
   }
-  return JSON.parse(cleaned) as T;
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch {
+    // Attempt recovery if stray text surrounds the JSON object/array
+    const firstBrace = cleaned.indexOf('{');
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1)) as T;
+    }
+    const firstBracket = cleaned.indexOf('[');
+    const lastBracket = cleaned.lastIndexOf(']');
+    if (firstBracket !== -1 && lastBracket > firstBracket) {
+      return JSON.parse(cleaned.slice(firstBracket, lastBracket + 1)) as T;
+    }
+    throw new Error(fallbackError);
+  }
 }
 
 const app = express();
@@ -493,15 +606,29 @@ CRITICAL RULES:
   }
 });
 
-// 5. Generate 20-Question AITS Sunday Mock Test
+// 5. Generate 20-Question AITS Sunday Mock Test (Unified Vault + Repo + Weak/Backlog Targets)
 app.post('/api/gemini/generate-mock', async (req: Request, res: Response) => {
   try {
-    const { examName, chapters, blueprint } = req.body as {
+    const {
+      examName,
+      chapters,
+      blueprint,
+      targetMarks,
+      durationMinutes,
+      examPatternLabel,
+      vaultContextSummary,
+      weakTargetsSummary,
+      linkedBookSummary,
+      driveBookLinks,
+      repoExtracts,
+    } = req.body as {
       examName?: string;
       chapters?: Array<{
         subjectName: string;
         chapterTitle: string;
         marksWeightage?: number;
+        status?: string;
+        isHard?: boolean;
         notes?: string;
       }>;
       blueprint?: {
@@ -516,6 +643,23 @@ app.post('/api/gemini/generate-mock', async (req: Request, res: Response) => {
           description?: string;
         }>;
       };
+      targetMarks?: number;
+      durationMinutes?: number;
+      examPatternLabel?: string;
+      vaultContextSummary?: string;
+      weakTargetsSummary?: string;
+      linkedBookSummary?: string;
+      driveBookLinks?: Array<{
+        subjectName: string;
+        label: string;
+        url: string;
+      }>;
+      repoExtracts?: Array<{
+        subjectName: string;
+        fileName: string;
+        docCategory: string;
+        excerpt: string;
+      }>;
     };
 
     if (!chapters || chapters.length === 0) {
@@ -524,41 +668,115 @@ app.post('/api/gemini/generate-mock', async (req: Request, res: Response) => {
     }
 
     const ai = getAiClient();
+    const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+
+    // Fetch up to 4 linked public Google Drive textbooks across selected subjects (memory-safe cap)
+    const safeDriveLinks = Array.isArray(driveBookLinks)
+      ? driveBookLinks
+          .filter((b) => b && typeof b.url === 'string' && b.url.trim().length > 0)
+          .slice(0, 4)
+      : [];
+    const fetchedBookLabels: string[] = [];
+    let mockBinaryChars = 0;
+    const MAX_MOCK_BINARY_CHARS = 16_000_000;
+
+    for (const book of safeDriveLinks) {
+      const label = `${book.subjectName || 'Subject'} — ${(book.label || 'DAV Textbook').trim()}`;
+      const result = await tryFetchPublicDrivePdf(book.url.trim());
+      if (
+        result.ok &&
+        result.base64 &&
+        mockBinaryChars + result.base64.length <= MAX_MOCK_BINARY_CHARS
+      ) {
+        mockBinaryChars += result.base64.length;
+        fetchedBookLabels.push(label);
+        parts.push({
+          inlineData: {
+            mimeType: 'application/pdf',
+            data: result.base64,
+          },
+        });
+        parts.push({
+          text: `(The attached Google Drive DAV textbook PDF above is "${label}". Draw authentic chapter questions and grammar/practice exercises from it.)`,
+        });
+      }
+    }
+
     const chapterContext = chapters
       .map(
         (c, idx) =>
-          `${idx + 1}. [${c.subjectName}] ${c.chapterTitle} (Weightage: ${c.marksWeightage ?? 5}M)${c.notes ? `\n   Key Notes: ${c.notes.slice(0, 600)}` : ''}`
+          `${idx + 1}. [${c.subjectName}] ${c.chapterTitle} (Weightage: ${c.marksWeightage ?? 5}M${c.status ? ` · ${c.status}` : ''}${c.isHard ? ' · HARD' : ''})${c.notes ? `\n   Key Notes: ${c.notes.slice(0, 500)}` : ''}`
       )
       .join('\n');
+
+    const resolvedMockMarks = Math.max(
+      20,
+      Math.min(100, Math.round(Number(targetMarks) || Number(blueprint?.totalMarks) || 70))
+    );
+    const resolvedMockDuration = Math.max(
+      30,
+      Math.min(180, Math.round(Number(durationMinutes) || (resolvedMockMarks <= 45 ? 45 : 60)))
+    );
 
     const blueprintSummary =
       blueprint?.sections && blueprint.sections.length > 0
         ? blueprint.sections
             .map((s) => `- ${s.name}: ${s.questionType} (${s.count} Qs × ${s.marksPerQuestion}M) ${s.description || ''}`)
             .join('\n')
-        : `- Section A: MCQ (8 Qs × 1M)\n- Section B: Assertion-Reason (3 Qs × 1M)\n- Section C: Short Answer (4 Qs × 2M)\n- Section D: Case-Study (2 Qs × 4M)\n- Section E: Long Answer (3 Qs × 5M)`;
+        : `- Section A: MCQs & Assertion-Reasoning (1M each)\n- Section B: Very Short Answer (2M each)\n- Section C: Short Answer (3M each)\n- Section D: Long Answer (5M each)\n- Section E: Case-Study / Map / Diagram-Based (4M each)`;
 
-    const prompt = `You are designing an All-India Test Series (AITS) Sunday Mock Test for "${examName || blueprint?.examName || 'DAV Annual Examination'}".
+    const repoExtractsBlock =
+      Array.isArray(repoExtracts) && repoExtracts.length > 0
+        ? `\nUPLOADED DAV TEXTBOOK & PREVIOUS PAPER EXTRACTS (from IndexedDB Repository):\n${repoExtracts
+            .slice(0, 6)
+            .map(
+              (doc) =>
+                `[${doc.subjectName} · ${doc.fileName} (${doc.docCategory.toUpperCase()})]:\n${doc.excerpt.slice(0, 2600)}`
+            )
+            .join('\n\n')}\n`
+        : '';
 
-Chapters Included (distribute the 20 questions fairly according to chapter weightage):
+    const multiBookHint =
+      safeDriveLinks.length > 0
+        ? `\nLINKED GOOGLE DRIVE TEXTBOOKS (${safeDriveLinks.length} total${fetchedBookLabels.length > 0 ? `, ${fetchedBookLabels.length} PDFs attached directly above` : ''}):\n${safeDriveLinks
+            .map((b, i) => `${i + 1}. [${b.subjectName}] ${b.label}`)
+            .join('\n')}\nMULTI-BOOK COVERAGE RULE: When a subject has multiple textbooks (e.g., English Literature/Reader + Practice/Grammar, or Hindi Gyan Sagar + Abhyas Sagar), ensure balanced questions covering BOTH Literature chapters AND Grammar/Practice book exercises!\n`
+        : linkedBookSummary?.trim()
+          ? `LINKED DAV TEXTBOOKS:\n${linkedBookSummary}\n`
+          : '';
+
+    const prompt = `You are the Senior DAV Paper Setter designing an authentic DAV Class VII (Bihar Zone) AITS Sunday Mock Test for "${examName || blueprint?.examName || 'DAV Class VII Annual Examination'}" (${examPatternLabel || `${resolvedMockMarks}-Mark DAV Bihar Zone Pattern`}).
+
+Chapters Included (distribute questions fairly according to authentic DAV chapter weightage):
 ${chapterContext}
 
-Active Exam Blueprint Rules (strictly follow these sections, question formats, and marks per question):
+Active DAV Exam Blueprint Rules (strictly follow authentic DAV Class VII Bihar Zone sections & question formats):
 ${blueprintSummary}
 
+${vaultContextSummary?.trim() ? `DAV PAPER VAULT — BIHAR ZONE BLUEPRINTS, PREVIOUS YEAR PATTERNS & RECURRING HOTSPOTS:\n${vaultContextSummary.slice(0, 6000)}\n` : ''}
+${weakTargetsSummary?.trim() ? `LIVE STUDENT WEAK / HARD / BACKLOG TARGETS (PRIORITIZE TARGETED PRACTICE ON THESE):\n${weakTargetsSummary.slice(0, 3200)}\n` : ''}
+${multiBookHint}${repoExtractsBlock}
 CRITICAL RULES:
-- Generate EXACTLY 20 mixed questions (id "m1" through "m20"), grouped cleanly by blueprint section order.
+- Generate EXACTLY 20 authentic DAV Bihar Zone mixed questions (id "m1" through "m20"), grouped cleanly in official DAV section order:
+  * Section A — MCQs & Assertion-Reasoning (1M each; include both conceptual MCQs and DAV-style Assertion (A) / Reason (R) items)
+  * Section B — Very Short Answer (2M each; Give Reason / Definitions / Short Numericals)
+  * Section C — Short Answer (3M each; Multi-step Reasoning / Diagrams / Structured 3-point answers)
+  * Section D — Long Answer (5M each; Derivations / Proofs / Experiments / Detailed Value-Based answers)
+  * Section E — Case-Study / Map / Diagram-Based Questions (4M each; include a realistic scenario/passage or diagram/map description in "passage")
+- Target total marks calibrated cleanly around ${resolvedMockMarks} Marks (or exact sum of the 20 questions matching the blueprint weightage) with durationMinutes = ${resolvedMockDuration}.
+- STRICT BIHAR ZONE AUTHENTICITY: Analyze the DAV Paper Vault blueprints, previous year papers, and recurring Bihar Zone question patterns above. Replicate authentic DAV school phrasing, difficulty balance (~30% direct NCERT/DAV textbook, ~50% standard application/numericals, ~20% HOTS/Assertion-Reason/Case-Study), and chapter weightage followed in DAV schools for years.
+- AUTOMATIC UNIFIED BLEND: Draw exercise patterns from ALL attached Google Drive textbooks & uploaded IndexedDB extracts above (balancing Literature AND Grammar/Practice whenever multiple books exist), AND deliberately target at least 35–40% of questions toward the student's live Weak / Hard / Backlog chapters and Revision Queue concepts when present!
 - Every question MUST tag its "subjectName", "chapterTitle", "sectionName", "questionType", "marks", and "conceptTag".
 - For MCQ and Assertion-Reason questions, ALWAYS provide exactly 4 options in "options".
-- For Case-Study questions, include a realistic scenario in "passage".
-- For Short Answer, Long Answer, or Fill-in-the-Blank questions, pass an empty array [] for "options".
-- Keep questions exam-authentic, clear, and strictly aligned to the provided chapters and DAV/CBSE level.`;
+- For Case-Study / Source / Diagram-based questions, include the complete scenario/source in "passage".
+- For Short Answer, Very Short Answer, Long Answer, or Map questions, pass an empty array [] for "options".`;
 
-    const response = await withRetry(() =>
-      ai.models.generateContent({
-        model: MODEL_NAME,
-        contents: prompt,
-        config: {
+    parts.push({ text: prompt });
+
+    const response = await generateContentResilient(ai, {
+      contents: { parts },
+      primaryTimeoutMs: 22000,
+      config: {
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -603,9 +821,8 @@ CRITICAL RULES:
             },
             required: ['title', 'totalMarks', 'durationMinutes', 'questions'],
           },
-        },
-      })
-    );
+      },
+    });
 
     const parsed = parseJsonSafe<Record<string, unknown>>(
       response.text,
@@ -810,17 +1027,18 @@ SUBJECT-BY-SUBJECT REMAINING SYLLABUS:
 ${JSON.stringify(compactSubjects, null, 2)}
 
 INSTRUCTIONS:
+0. MAJOR 6 PERCENTAGE SUBJECTS RULE (CRITICAL): ONLY Mathematics, Science, Social Science (SST/SSC), English, Hindi, and Sanskrit are the 6 Major subjects that count toward the student's final exam percentage. Computer & AI, General Knowledge (GK), and Naitik Shiksha are Grade / Oral-only subjects and do NOT affect percentage—so keep priorityChapters, pt3Strategy, and subjectWatchlist focused strictly on the 6 Major percentage subjects!
 1. Evaluate realistic feasibility honestly using the TWO-PHASE split:
    - paceStatus must be one of: "On Track", "Focused Sprint", or "High-Intensity".
-   - dailyPaceSummary: Separate Phase 1 fresh chapters/day (for untouched Pending chapters up to ${body.syllabusGoalDate}) from Phase 2 fast HY weekend revision pace! Keep it crisp (1–2 sentences).
-   - pt3ReadinessNote: 1–2 sentences focused specifically on what to lock down before ${body.pt3ExamDate} (prioritize high-marks Pending chapters first, plus quick DPP revision for HY carryover chapters).
-2. priorityChapters: Pick the TOP 6 highest-ROI REMAINING chapters from the list above (prioritizing untouched "Pending" chapters first, plus any high-weightage HY carryover "Needs Revision" chapter critical for PT-4).
+   - dailyPaceSummary: Separate Phase 1 fresh chapters/day (for untouched Pending chapters in the 6 Major percentage subjects up to ${body.syllabusGoalDate}) from Phase 2 fast HY weekend revision pace! Keep it crisp (1–2 sentences).
+   - pt3ReadinessNote: 1–2 sentences focused specifically on what to lock down before ${body.pt3ExamDate} in the 6 Major percentage subjects (prioritize high-marks Pending chapters first, plus quick DPP revision for HY carryover chapters).
+2. priorityChapters: Pick the TOP 6 highest-ROI REMAINING chapters from the 6 Major percentage subjects (prioritizing untouched "Pending" chapters first, plus any high-weightage HY carryover "Needs Revision" chapter critical for PT-4).
    - CRITICAL: Copy "subjectName" and "chapterTitle" EXACTLY as provided in the input so the UI can link directly to the Lecture Room.
    - Tag each targetWindow as "Before PT-4" or "Before Feb 1".
    - Give a crisp 1-sentence reason mentioning blueprint marks and whether it needs fresh learning or quick HY revision.
    - If 0 remaining chapters exist, return an empty array [] and celebrate full syllabus completion!
 3. pt3Strategy: Provide 4 crisp, practical, student-friendly action tactics tailored to their Phase 1 vs Phase 2 split and DAV blueprint (no generic fluff).
-4. subjectWatchlist: List the top 4 subjects with the biggest remaining workload or marks gap, with exact remainingChapters, remainingMarks, and a 1-line actionTip.
+4. subjectWatchlist: List the top 4 Major percentage subjects with the biggest remaining workload or marks gap, with exact remainingChapters, remainingMarks, and a 1-line actionTip.
 5. Keep tone energetic, practical, clear English (suitable for an Indian DAV Class 7 student). Return strictly valid JSON.`;
 
     const response = await withRetry(() =>
@@ -2322,14 +2540,40 @@ app.post('/api/gemini/reschedule-pt3', async (req: Request, res: Response) => {
     const ai = getAiClient();
     const targetPace = Math.max(1, Math.min(6, Number(dailyTargetChapters) || 2));
 
+    // Reserve a dedicated 5-day PT-4 revision buffer when >=10 days remain (e.g., finish by 13 Jan for an 18 Jan exam)
+    const parseLocalDate = (iso: string) => {
+      const [y, m, d] = iso.split('-').map(Number);
+      return new Date(y, (m || 1) - 1, d || 1);
+    };
+    const formatLocalDate = (dt: Date) =>
+      `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+    const addDaysStr = (iso: string, delta: number) => {
+      const dt = parseLocalDate(iso);
+      dt.setDate(dt.getDate() + delta);
+      return formatLocalDate(dt);
+    };
+    const daysUntilPt4 = Math.round(
+      (parseLocalDate(pt3ExamDate).getTime() - parseLocalDate(todayISO).getTime()) /
+        (1000 * 60 * 60 * 24)
+    );
+    const revisionBufferDays =
+      daysUntilPt4 >= 10 ? 5 : daysUntilPt4 >= 6 ? 3 : daysUntilPt4 >= 3 ? 1 : 0;
+    const rawCutoffISO =
+      revisionBufferDays > 0 ? addDaysStr(pt3ExamDate, -revisionBufferDays) : todayISO;
+    const pt4RevisionCutoffISO = rawCutoffISO < todayISO ? todayISO : rawCutoffISO;
+    const revisionWindowStartISO = addDaysStr(pt4RevisionCutoffISO, 1);
+    const revisionWindowEndISO = addDaysStr(pt3ExamDate, -1);
+
     const prompt = `You are an elite DAV Class 7 Academic Strategist & Exam Scheduler.
-A student has entered their CURRENT (possibly partial) PT-4 exam portion and wants you to RESCHEDULE their syllabus and build a complete, realistic PT-4 sprint plan.
+A student has entered their CURRENT (possibly partial) PT-4 exam portion and wants you to RESCHEDULE their syllabus and build a complete, realistic PT-4 sprint plan WITH A DEDICATED PRE-EXAM REVISION BUFFER.
 
 DATES & CONSTRAINTS:
 - Today: ${todayISO}
 - Overall PT-4 Start Date (${pt3ExamTitle || 'PT-4 Examination'}): ${pt3ExamDate}
+- MANDATORY PT-4 Syllabus Completion Cutoff: ${pt4RevisionCutoffISO} (ALL fresh PT-4 chapters MUST finish on or before this date — e.g., within 10–15 Jan for an 18 Jan exam!)
+- Dedicated PT-4 Full Revision Window: ${revisionWindowStartISO <= revisionWindowEndISO ? `${revisionWindowStartISO} to ${revisionWindowEndISO} (${revisionBufferDays} pure revision days for PYQs, notes & 40M mock tests)` : 'Final pre-exam revision'}
 - Full Annual Syllabus Target Date: ${fullSyllabusGoalDate || pt3ExamDate}
-- Preferred Daily Pace: ~${targetPace} chapters/day (can slightly flex if exam is very close)
+- Preferred Daily Pace: ~${targetPace} chapters/day (increase slightly if needed so all PT-4 chapters finish on or before ${pt4RevisionCutoffISO})
 
 PT-4 PORTION ENTERED SO FAR (subjects may be "confirmed", "partial", or "tbd"):
 ${JSON.stringify(pt3Subjects, null, 2)}
@@ -2338,14 +2582,16 @@ REMAINING NON-PT-4 FINAL EXAM CHAPTERS (to schedule AFTER PT-4 or in light overf
 ${JSON.stringify((otherPendingChapters || []).slice(0, 60), null, 2)}
 
 CRITICAL SCHEDULING & STRATEGY RULES:
-1. PT-4 PRIORITY FIRST: Every incomplete PT-4 chapter (status Pending, Backlog, or Needs Revision) MUST be assigned a \`scheduledDate\` (YYYY-MM-DD) between ${todayISO} and AT LEAST 1 day BEFORE its subject's \`examDate\` (or before ${pt3ExamDate} if no subject-specific date is set).
-2. COMPLETED PT-4 CHAPTERS: Do NOT move already Completed chapters backward into heavy fresh study; instead include a brief "PYQ & DPP Drill" or "Fast Revision" task in \`dailyPlan\` 1–2 days before the exam!
-3. RESPECT SUBJECT-SPECIFIC EXAM DATES: If Science is on an earlier date than Hindi, finish Science PT-4 chapters first.
-4. INTERLEAVING & WEIGHTAGE: Pair heavy Tier-1 (Maths/Science/SST) chapters with lighter/language chapters on the same day. Put Must-Master blueprint & PYQ hotspot chapters earlier so the student has revision time.
-5. PARTIAL / TBD SUBJECTS: Keep 1–2 smart buffer slots before PT-4 (and explain in \`unannouncedSubjectsAdvice\`) so if teachers announce remaining chapters later, the student can plug them in and re-run without falling behind.
-6. POST-PT-4 FULL SYLLABUS SAFETY: For \`otherPendingChapters\` (non-PT-4 Final Exam chapters), assign them \`scheduledDate\` values AFTER ${pt3ExamDate} up to ${fullSyllabusGoalDate || pt3ExamDate} in \`chapterScheduleUpdates\` so the student's Today's Class stays laser-focused on PT-4 right now!
-7. \`dailyPlan\`: Return a clear, day-by-day plan from ${todayISO} up to ${pt3ExamDate} (max 18 days; if more days remain, group the immediate next 14 days + final pre-exam revision days). Every task linked to a syllabus chapter MUST include its exact \`chapterId\` and \`subjectId\`. Include \`customTopics\` as tasks too (with empty \`chapterId: ""\`).
-8. Return strictly valid JSON matching the schema.`;
+0. MAJOR 6 PERCENTAGE SUBJECTS FIRST: Only Mathematics, Science, Social Science (SST/SSC), English, Hindi, and Sanskrit count toward final exam percentage. Computer & AI, GK, and Naitik Shiksha are Grade / Oral-only (non-percentage) — never let them crowd out weekday slots for the 6 Major subjects; slot Grade/Oral subjects only on light weekend/overflow slots.
+1. PT-4 REVISION CUTOFF FIRST: Every incomplete PT-4 chapter (status Pending, Backlog, or Needs Revision) MUST be assigned a \`scheduledDate\` (YYYY-MM-DD) between ${todayISO} and ${pt4RevisionCutoffISO} (and at least 3–5 days before its subject's \`examDate\` whenever possible) so the student finishes learning ALL PT-4 chapters early and gets full revision time before ${pt3ExamDate}!
+2. DEDICATED REVISION DAYS (${revisionWindowStartISO} to ${revisionWindowEndISO}): Do NOT schedule brand-new unstudied chapters during this revision buffer. Fill those days in \`dailyPlan\` exclusively with "Full PT-4 Revision", "PYQ & DPP Drill", "Formula / Diagram Recap", and "40-Mark PT-4 Mock Practice".
+3. COMPLETED PT-4 CHAPTERS: Do NOT move already Completed chapters backward into heavy fresh study; instead include a brief "PYQ & DPP Drill" or "Fast Revision" task in \`dailyPlan\` during the revision window!
+4. RESPECT SUBJECT-SPECIFIC EXAM DATES: If Science is on an earlier date than Hindi, finish Science PT-4 chapters first.
+5. INTERLEAVING & WEIGHTAGE: Pair heavy Tier-1 (Maths/Science/SST) chapters with lighter/language chapters on the same day. Put Must-Master blueprint & PYQ hotspot chapters earlier so the student has extra revision cycles.
+6. PARTIAL / TBD SUBJECTS: Keep 1–2 smart buffer slots before ${pt4RevisionCutoffISO} (and explain in \`unannouncedSubjectsAdvice\`) so if teachers announce remaining chapters later, the student can plug them in and re-run without eating into revision days.
+7. POST-PT-4 FULL SYLLABUS SAFETY: For \`otherPendingChapters\` (non-PT-4 Final Exam chapters), NEVER schedule them inside the PT-4 Revision Window (${revisionWindowStartISO} to ${pt3ExamDate}); assign them \`scheduledDate\` values AFTER ${pt3ExamDate} up to ${fullSyllabusGoalDate || pt3ExamDate} in \`chapterScheduleUpdates\`.
+8. \`dailyPlan\`: Return a clear, day-by-day plan from ${todayISO} up to ${pt3ExamDate} (max 18 days; if more days remain, group the immediate next 14 days + the final ${revisionBufferDays}-day PT-4 revision sprint). Every task linked to a syllabus chapter MUST include its exact \`chapterId\` and \`subjectId\`. Include \`customTopics\` as tasks too (with empty \`chapterId: ""\`).
+9. Return strictly valid JSON matching the schema.`;
 
     const response = await withRetry(() =>
       ai.models.generateContent({
@@ -2473,6 +2719,874 @@ CRITICAL SCHEDULING & STRATEGY RULES:
     });
   } catch (err) {
     sendGeminiError(res, err, 'Failed to reschedule PT-4 portion with Gemini.');
+  }
+});
+
+// 13. Lightweight Inbuilt AI Study Assistant (Syllabus Summary JSON Only)
+app.post('/api/gemini/study-assistant', async (req: Request, res: Response) => {
+  try {
+    const { prompt, history, syllabusSummary } = req.body as {
+      prompt?: string;
+      history?: Array<{ role: 'user' | 'assistant'; text: string }>;
+      syllabusSummary?: Record<string, unknown>;
+    };
+
+    const cleanPrompt = (prompt || '').trim();
+    if (!cleanPrompt) {
+      res.status(400).json({ error: 'Please type or speak a question first.' });
+      return;
+    }
+
+    const ai = getAiClient();
+    const compactSummaryStr = JSON.stringify(syllabusSummary || {}).slice(0, 64000);
+    const recentTurns = (history || [])
+      .slice(-6)
+      .map((m) => `${m.role === 'user' ? 'Student' : 'Assistant'}: ${(m.text || '').slice(0, 600)}`)
+      .join('\n');
+
+    const fullContents = `UNIFIED LIVE ECOSYSTEM SUMMARY (Compact JSON across all 9 VK-PW Topper Engine tabs):
+${compactSummaryStr}
+
+${recentTurns ? `RECENT CONVERSATION:\n${recentTurns}\n` : ''}
+STUDENT'S CURRENT QUESTION:
+${cleanPrompt}`;
+
+    const response = await generateContentResilient(ai, {
+      contents: fullContents,
+      primaryTimeoutMs: 18000,
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            reply: {
+              type: Type.STRING,
+              description:
+                'Crisp, helpful conversational reply mirroring the student language (Hinglish, English, or Hindi).',
+            },
+            actions: {
+              type: Type.ARRAY,
+              description:
+                'Schedule actions to execute ONLY when the student explicitly requests moving, shifting, skipping, prioritizing today, or rebalancing chapters. Leave empty [] for normal Q&A.',
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  type: {
+                    type: Type.STRING,
+                    enum: [
+                      'reschedule_chapter',
+                      'skip_chapter',
+                      'remove_from_today',
+                      'clear_today',
+                      'rebalance_all',
+                    ],
+                  },
+                  subjectId: {
+                    type: Type.STRING,
+                    description:
+                      'EXACT subject "id" from syllabusSummary.subjects (or "" only for clear_today / rebalance_all).',
+                  },
+                  chapterId: {
+                    type: Type.STRING,
+                    description:
+                      'EXACT chapter "id" from syllabusSummary.subjects[].chapters[] (MANDATORY for reschedule_chapter, skip_chapter, and remove_from_today; "" only for clear_today / rebalance_all).',
+                  },
+                  subjectName: {
+                    type: Type.STRING,
+                    description: 'Exact subject name from syllabusSummary.',
+                  },
+                  chapterTitle: {
+                    type: Type.STRING,
+                    description:
+                      'Exact chapter title from syllabusSummary (MANDATORY for reschedule_chapter, skip_chapter, and remove_from_today; "" only for clear_today / rebalance_all).',
+                  },
+                  targetDate: {
+                    type: Type.STRING,
+                    description:
+                      'YYYY-MM-DD date for reschedule_chapter (MANDATORY for reschedule_chapter; "" for skip_chapter, remove_from_today, clear_today, or rebalance_all).',
+                  },
+                  reason: { type: Type.STRING },
+                },
+                required: [
+                  'type',
+                  'subjectId',
+                  'chapterId',
+                  'subjectName',
+                  'chapterTitle',
+                  'targetDate',
+                ],
+              },
+            },
+          },
+          required: ['reply', 'actions'],
+        },
+        systemInstruction: `You are the inbuilt VK-PW AI Study Assistant with unified live read AND smart reschedule access across ALL 9 modules of the student's DAV Class 7 workspace:
+1. Dashboard & Exam Countdowns (PT-4 vs Final syllabus progress %)
+2. Today's Class (exact chapters scheduled for today)
+3. PT-4 Portion (confirmed/partial/TBD subjects, PT-4 chapters & readiness %, 13 Jan revision cutoff)
+4. Subjects & Chapters (completion ticks, Hard flags, Backlog flags, DPP scores, blueprint priorities)
+5. DAV Paper Vault (analyzed PYQ papers, Bihar Zone / DAV blueprints, and recurring Hotspot chapters)
+6. Exam Paper Generator & Book Repo (saved Drive links, local IndexedDB books/papers count, generated DAV exam papers)
+7. Backlog Killer (overdue chapters & days overdue)
+8. Sunday Mock Test (score history, average %, and weak concepts)
+9. Revision Queue (unresolved weak concepts from DPP & Mock auto-grading)
+
+STRICT RULES:
+1. Answer strictly using the exact live numbers, subject IDs/names, chapter IDs/titles, statuses, Hard/Backlog flags, Vault hotspots, PT-4 breakdown, and Mock Test history in the UNIFIED LIVE ECOSYSTEM SUMMARY JSON. Never invent or guess IDs or data.
+2. MAJOR 6 PERCENTAGE SUBJECTS RULE: Remember that ONLY Mathematics, Science, Social Science (SST/SSC), English, Hindi, and Sanskrit are the 6 Major percentage-counting subjects. Computer & AI, General Knowledge (GK), and Naitik Shiksha are Grade / Oral-only subjects and do NOT affect the student's final percentage — always lead with Major 6 percentage progress ("major6CompletionPct") when discussing syllabus readiness or priority.
+3. LIVE RESCHEDULING CAPABILITY (CRITICAL):
+   - ONLY populate the "actions" array when the student EXPLICITLY asks to reschedule, move, shift, swap, skip, remove from today, clear today, prioritize for today, push to tomorrow/Sunday/weekend, or rebalance their study schedule.
+   - For pure informational questions (e.g., "Kitna syllabus bacha hai?", "Kaunsa hard chapter pending hai?"), ALWAYS return "actions": [].
+   - Action types:
+     * "remove_from_today": Remove a specific chapter from Today's Agenda WITHOUT pulling any replacement chapter into Today, and automatically reschedule that chapter to the next available free future day (respecting the PT-4 revision cutoff & Major 6 balance). Use this whenever the student says "aaj se Maths hata do", "remove Science from today", "today se hata do", etc. Copy exact "subjectId", "chapterId", "subjectName", "chapterTitle" from todayClasses/subjects!
+     * "clear_today": Clear ALL incomplete chapters from Today's Agenda (keeping Today completely free) and automatically spread/reschedule them across upcoming free days (use when the student says "aaj ka pura schedule hata do", "clear today", "aaj kuch nahi padhna / today khali kar do"). Use "" for subjectId/chapterId/subjectName/chapterTitle/targetDate.
+     * "reschedule_chapter": Move a specific chapter to a specific YYYY-MM-DD "targetDate" (use todayISO for "aaj/today", tomorrowISO for "kal/tomorrow", dayAfterTomorrowISO for "parso", nextSundayISO for "Sunday", or the exact requested YYYY-MM-DD date). Copy exact "subjectId", "chapterId", "subjectName", and "chapterTitle".
+     * "skip_chapter": Remove a chapter from today's agenda, smoothly push it to the next available day/weekend slot, AND auto-pull the next highest-priority Major 6 / PT-4 chapter into Today. Use this ONLY when the student asks to skip/swap/replace today's chapter with another chapter.
+     * "rebalance_all": Rebalance the entire schedule with PT-4 chapters finishing before the 5-day revision buffer (pt4RevisionCutoffDate) and Major 6 subjects prioritized on weekdays. (Use "" for subjectId/chapterId/subjectName/chapterTitle/targetDate.)
+   - If the student asks to move or remove multiple chapters (e.g., "aaj ke saare chapters kal shift kar do"), emit one action object per chapter with its exact chapterId and chapterTitle!
+   - Keep PT-4 chapters on or before "pt4RevisionCutoffDate" whenever possible so the student's pre-PT-4 revision days stay protected.
+   - When emitting actions, confirm clearly in "reply" what you have updated (exact chapter title and date/removal) and mention they can click Undo anytime.
+4. Language mirroring: If the student asks in Hinglish (e.g., "Maths ka Triangles aaj shift kar do", "Aaj se Science hata do"), reply in crisp, energetic, easy-to-read Hinglish. If they ask in English, reply in clear English. If in Hindi, reply in Hindi.
+5. Keep answers fast, scannable, and practical (short headline + crisp bullet points with exact chapter names, marks, scores, and dates). Avoid walls of text.`,
+      },
+    });
+
+    const rawText = (response.text ?? '').trim();
+    if (!rawText) {
+      throw new Error('Gemini returned an empty reply.');
+    }
+
+    type NormalizedAction = {
+      type:
+        | 'reschedule_chapter'
+        | 'skip_chapter'
+        | 'remove_from_today'
+        | 'clear_today'
+        | 'rebalance_all';
+      subjectId?: string;
+      chapterId?: string;
+      subjectName?: string;
+      chapterTitle?: string;
+      targetDate?: string;
+      reason?: string;
+    };
+
+    const ALLOWED_ACTION_TYPES = [
+      'reschedule_chapter',
+      'skip_chapter',
+      'remove_from_today',
+      'clear_today',
+      'rebalance_all',
+    ];
+
+    let reply = rawText;
+    let actions: NormalizedAction[] = [];
+
+    try {
+      const parsed = JSON.parse(rawText) as {
+        reply?: unknown;
+        actions?: unknown;
+      };
+      if (typeof parsed?.reply === 'string' && parsed.reply.trim()) {
+        reply = parsed.reply.trim();
+      }
+      if (Array.isArray(parsed?.actions)) {
+        actions = parsed.actions
+          .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
+          .filter((a) => ALLOWED_ACTION_TYPES.includes(String(a.type)))
+          .slice(0, 20)
+          .map((a) => ({
+            type: a.type as NormalizedAction['type'],
+            subjectId: typeof a.subjectId === 'string' && a.subjectId.trim() ? a.subjectId.trim() : undefined,
+            chapterId: typeof a.chapterId === 'string' && a.chapterId.trim() ? a.chapterId.trim() : undefined,
+            subjectName: typeof a.subjectName === 'string' && a.subjectName.trim() ? a.subjectName.trim() : undefined,
+            chapterTitle: typeof a.chapterTitle === 'string' && a.chapterTitle.trim() ? a.chapterTitle.trim() : undefined,
+            targetDate: typeof a.targetDate === 'string' && a.targetDate.trim() ? a.targetDate.trim() : undefined,
+            reason: typeof a.reason === 'string' && a.reason.trim() ? a.reason.trim() : undefined,
+          }));
+      }
+    } catch {
+      reply = rawText;
+      actions = [];
+    }
+
+    // Server-side safety resolver: if Gemini omitted chapterId/chapterTitle in a reschedule_chapter
+    // or skip_chapter action, match the exact chapter from syllabusSummary using subject + prompt/reply text.
+    const summarySubjects = Array.isArray((syllabusSummary as { subjects?: unknown })?.subjects)
+      ? ((syllabusSummary as {
+          subjects: Array<{
+            id?: string;
+            name?: string;
+            chapters?: Array<{ id?: string; title?: string; status?: string; date?: string }>;
+          }>;
+        }).subjects)
+      : [];
+    const summaryTodayISO =
+      typeof (syllabusSummary as { todayISO?: unknown })?.todayISO === 'string'
+        ? ((syllabusSummary as { todayISO: string }).todayISO)
+        : '';
+
+    const normalizeText = (s: string) =>
+      s
+        .toLowerCase()
+        .replace(/^ch\s*0*\d+\s*[:.-]\s*/i, '')
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    if (actions.length > 0 && summarySubjects.length > 0) {
+      const contextTextLower = `${cleanPrompt} ${reply}`.toLowerCase();
+      const wantsRemove = /\b(hata|hatane|hatado|remove|clear|khali|cancel|nikal)\b/i.test(cleanPrompt);
+      actions = actions.map((rawAct) => {
+        // Convert empty-date reschedule_chapter into remove_from_today when user asked to remove/clear
+        const act: NormalizedAction =
+          rawAct.type === 'reschedule_chapter' && !rawAct.targetDate && wantsRemove
+            ? { ...rawAct, type: 'remove_from_today' }
+            : rawAct;
+
+        if (act.type === 'rebalance_all' || act.type === 'clear_today') return act;
+
+        // Check if chapterId already validly exists
+        if (act.chapterId) {
+          for (const sub of summarySubjects) {
+            const found = (sub.chapters || []).find((c) => c.id === act.chapterId);
+            if (found) {
+              return {
+                ...act,
+                subjectId: sub.id || act.subjectId,
+                subjectName: sub.name || act.subjectName,
+                chapterTitle: found.title || act.chapterTitle,
+              };
+            }
+          }
+        }
+
+        // Scope subjects by subjectId or subjectName if available
+        let candidateSubs = summarySubjects;
+        if (act.subjectId) {
+          const exactSub = summarySubjects.filter((s) => s.id === act.subjectId);
+          if (exactSub.length > 0) candidateSubs = exactSub;
+        } else if (act.subjectName) {
+          const sn = act.subjectName.toLowerCase();
+          const matchedSub = summarySubjects.filter(
+            (s) => (s.name || '').toLowerCase().includes(sn) || sn.includes((s.name || '').toLowerCase())
+          );
+          if (matchedSub.length > 0) candidateSubs = matchedSub;
+        }
+
+        // Score every chapter in candidateSubs against chapterTitle, reply, and user prompt
+        const targetTitleNorm = act.chapterTitle ? normalizeText(act.chapterTitle) : '';
+        let bestMatch: { sub: (typeof summarySubjects)[number]; ch: { id?: string; title?: string }; score: number } | null = null;
+
+        for (const sub of candidateSubs) {
+          for (const ch of sub.chapters || []) {
+            const titleRaw = (ch.title || '').toLowerCase();
+            const titleNorm = normalizeText(ch.title || '');
+            let score = 0;
+
+            if (targetTitleNorm && titleNorm) {
+              if (titleNorm === targetTitleNorm) score += 100;
+              else if (titleNorm.includes(targetTitleNorm) || targetTitleNorm.includes(titleNorm)) score += 70;
+            }
+            if (titleRaw && contextTextLower.includes(titleRaw)) {
+              score += 90;
+            } else if (titleNorm && titleNorm.length >= 4 && contextTextLower.includes(titleNorm)) {
+              score += 65;
+            } else if (titleNorm) {
+              const words = titleNorm.split(' ').filter((w) => w.length >= 4);
+              const matchedWords = words.filter((w) => contextTextLower.includes(w));
+              if (matchedWords.length > 0) {
+                score += matchedWords.length * 25;
+              }
+            }
+            // If skipping today's subject without naming a chapter, prefer today's chapter in that subject
+            if (
+              score === 0 &&
+              summaryTodayISO &&
+              ch.date === summaryTodayISO &&
+              ch.status !== 'Completed' &&
+              candidateSubs.length === 1
+            ) {
+              score += 30;
+            }
+
+            if (score > 0 && (!bestMatch || score > bestMatch.score)) {
+              bestMatch = { sub, ch, score };
+            }
+          }
+        }
+
+        if (bestMatch) {
+          return {
+            ...act,
+            subjectId: bestMatch.sub.id || act.subjectId,
+            subjectName: bestMatch.sub.name || act.subjectName,
+            chapterId: bestMatch.ch.id || act.chapterId,
+            chapterTitle: bestMatch.ch.title || act.chapterTitle,
+          };
+        }
+        return act;
+      });
+    }
+
+    res.json({ reply, actions });
+  } catch (err) {
+    sendGeminiError(res, err, 'AI Study Assistant could not respond right now.');
+  }
+});
+
+// Helper: Strictly validate & safely fetch public Google Drive PDF (SSRF-safe allowlist)
+const STRICT_DRIVE_ID_RE = /^[a-zA-Z0-9_-]{10,90}$/;
+
+function extractSafeGoogleDriveFileId(rawUrl: string): string | null {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed.startsWith('http') ? trimmed : `https://${trimmed}`);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return null;
+    }
+    const host = parsed.hostname.replace(/^www\./, '').toLowerCase();
+    if (host !== 'drive.google.com' && host !== 'docs.google.com') {
+      return null;
+    }
+    const pathMatch = parsed.pathname.match(/\/(?:file\/d|d)\/([a-zA-Z0-9_-]{10,90})/);
+    if (pathMatch?.[1] && STRICT_DRIVE_ID_RE.test(pathMatch[1])) {
+      return pathMatch[1];
+    }
+    const queryId = parsed.searchParams.get('id');
+    if (queryId && STRICT_DRIVE_ID_RE.test(queryId)) {
+      return queryId;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+async function tryFetchPublicDrivePdf(
+  rawUrl: string
+): Promise<{ ok: boolean; base64?: string; sizeBytes?: number; note: string }> {
+  const fileId = extractSafeGoogleDriveFileId(rawUrl);
+  if (!fileId) {
+    return {
+      ok: false,
+      note: 'Google Drive link format not recognized as a direct Drive file ID — used uploaded local files & syllabus instead.',
+    };
+  }
+
+  try {
+    const downloadUrl = `https://drive.google.com/uc?export=download&id=${encodeURIComponent(fileId)}`;
+    const response = await fetch(downloadUrl, {
+      redirect: 'follow',
+      headers: { 'User-Agent': 'aistudio-build' },
+      signal: AbortSignal.timeout(10000),
+    });
+
+    if (!response.ok) {
+      return {
+        ok: false,
+        note: `Google Drive returned HTTP ${response.status} (file may be private or restricted) — used local files & DAV syllabus.`,
+      };
+    }
+
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+    const contentLength = Number(response.headers.get('content-length') || 0);
+    const MAX_DRIVE_BYTES = 10 * 1024 * 1024; // 10 MB memory-safe cap
+
+    if (contentLength > MAX_DRIVE_BYTES) {
+      return {
+        ok: false,
+        note: 'Google Drive PDF exceeds 10 MB live-fetch cap — upload a local chapter/book PDF directly for instant chunked parsing.',
+      };
+    }
+
+    const arrayBuf = await response.arrayBuffer();
+    if (arrayBuf.byteLength > MAX_DRIVE_BYTES) {
+      return {
+        ok: false,
+        note: 'Google Drive PDF exceeds 10 MB live-fetch cap — upload locally for reliable parsing.',
+      };
+    }
+
+    const headerBytes = new Uint8Array(arrayBuf.slice(0, 5));
+    const isPdfSignature =
+      headerBytes[0] === 0x25 &&
+      headerBytes[1] === 0x50 &&
+      headerBytes[2] === 0x44 &&
+      headerBytes[3] === 0x46;
+
+    if (!isPdfSignature && !contentType.includes('application/pdf')) {
+      return {
+        ok: false,
+        note: 'Google Drive returned a sign-in or virus-scan confirmation page instead of raw PDF — used uploaded local papers & syllabus.',
+      };
+    }
+
+    const base64 = Buffer.from(arrayBuf).toString('base64');
+    return {
+      ok: true,
+      base64,
+      sizeBytes: arrayBuf.byteLength,
+      note: `Fetched public Google Drive PDF (${(arrayBuf.byteLength / (1024 * 1024)).toFixed(2)} MB) directly.`,
+    };
+  } catch {
+    return {
+      ok: false,
+      note: 'Google Drive direct fetch timed out or was blocked — seamlessly used local repository files & DAV syllabus.',
+    };
+  }
+}
+
+// 14. DAV Book Repository & Authentic DAV Bihar Zone Exam Paper Generator (70M Default / Vault Blueprint / 40M PT-4 / Custom)
+app.post('/api/gemini/generate-final-paper', async (req: Request, res: Response) => {
+  try {
+    const {
+      subjectId,
+      subjectName,
+      subjectChapters,
+      targetMarks,
+      durationMinutes,
+      examPreset,
+      examTypeLabel,
+      pyqPatternSummary,
+      vaultHotspotsSummary,
+      vaultBlueprintsSummary,
+      weakTargetSummary,
+      driveBookUrl,
+      driveBookLinks,
+      documents,
+      customFocusNotes,
+    } = req.body as {
+      subjectId?: string;
+      subjectName?: string;
+      subjectChapters?: Array<{
+        title: string;
+        marksWeightage: number;
+        status: string;
+        isHard?: boolean;
+        termOrigin?: string;
+        priorityTier?: string;
+      }>;
+      targetMarks?: number;
+      durationMinutes?: number;
+      examPreset?: 'annual-70' | 'vault-blueprint' | 'pt4-40' | 'custom';
+      examTypeLabel?: string;
+      pyqPatternSummary?: string;
+      vaultHotspotsSummary?: string;
+      vaultBlueprintsSummary?: string;
+      weakTargetSummary?: string;
+      driveBookUrl?: string;
+      driveBookLinks?: Array<{
+        label?: string;
+        url: string;
+      }>;
+      documents?: Array<{
+        fileName: string;
+        docCategory: string;
+        mimeType: string;
+        extractedText?: string;
+        inlineBase64?: string;
+      }>;
+      customFocusNotes?: string;
+    };
+
+    if (!subjectName) {
+      res.status(400).json({ error: 'Subject name is required to generate the exam paper.' });
+      return;
+    }
+
+    const resolvedTargetMarks = Math.max(
+      15,
+      Math.min(100, Math.round(Number(targetMarks) || 70))
+    );
+    const resolvedDurationMinutes = Math.max(
+      45,
+      Math.min(
+        180,
+        Math.round(
+          Number(durationMinutes) ||
+            (resolvedTargetMarks >= 65
+              ? 180
+              : resolvedTargetMarks >= 50
+                ? 120
+                : resolvedTargetMarks >= 35
+                  ? 90
+                  : 60)
+        )
+      )
+    );
+    const resolvedExamLabel =
+      (examTypeLabel || '').trim() ||
+      (examPreset === 'pt4-40'
+        ? 'Periodic Test-4 (PT-4) Examination'
+        : examPreset === 'custom'
+          ? `DAV Class VII Practice Examination (${resolvedTargetMarks} Marks)`
+          : 'Annual / Final Examination (Bihar Zone)');
+
+    const ai = getAiClient();
+    const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+    const sourceDocNames: string[] = [];
+
+    // Shared binary payload budget across all Drive PDFs & scanned uploads (4GB RAM safe)
+    let totalBinaryChars = 0;
+    const MAX_TOTAL_BINARY_CHARS = 18_000_000; // ~13.5 MB raw equivalent
+
+    // 1) Collect & fetch ALL attached public Google Drive textbook links (multi-book support + legacy single URL fallback)
+    const normalizedDriveLinks: Array<{ label: string; url: string }> = [];
+    const seenUrls = new Set<string>();
+    if (Array.isArray(driveBookLinks)) {
+      for (let i = 0; i < driveBookLinks.length && normalizedDriveLinks.length < 6; i++) {
+        const entry = driveBookLinks[i];
+        const u = typeof entry?.url === 'string' ? entry.url.trim() : '';
+        if (!u || seenUrls.has(u)) continue;
+        seenUrls.add(u);
+        normalizedDriveLinks.push({
+          label:
+            typeof entry?.label === 'string' && entry.label.trim()
+              ? entry.label.trim()
+              : `DAV Textbook ${normalizedDriveLinks.length + 1}`,
+          url: u,
+        });
+      }
+    }
+    if (typeof driveBookUrl === 'string' && driveBookUrl.trim() && !seenUrls.has(driveBookUrl.trim())) {
+      normalizedDriveLinks.push({
+        label: 'Google Drive DAV Textbook PDF',
+        url: driveBookUrl.trim(),
+      });
+    }
+
+    let driveFetchStatus: 'none' | 'fetched' | 'fallback' = 'none';
+    let driveFetchNote = '';
+    const fetchedDriveBooks: string[] = [];
+    const fallbackDriveBooks: string[] = [];
+
+    for (const book of normalizedDriveLinks) {
+      const driveResult = await tryFetchPublicDrivePdf(book.url);
+      if (driveResult.ok && driveResult.base64) {
+        if (totalBinaryChars + driveResult.base64.length <= MAX_TOTAL_BINARY_CHARS) {
+          totalBinaryChars += driveResult.base64.length;
+          const mb = ((driveResult.sizeBytes || 0) / (1024 * 1024)).toFixed(2);
+          fetchedDriveBooks.push(`${book.label} (${mb} MB)`);
+          sourceDocNames.push(`${book.label} (Google Drive PDF)`);
+          parts.push({
+            inlineData: {
+              mimeType: 'application/pdf',
+              data: driveResult.base64,
+            },
+          });
+          parts.push({
+            text: `(The attached Google Drive textbook PDF above is "${book.label}" for ${subjectName}. Analyze its chapters, exercises, passages, and grammar/practice patterns carefully.)`,
+          });
+        } else {
+          fallbackDriveBooks.push(`${book.label} (skipped due to combined 13.5 MB memory cap)`);
+        }
+      } else {
+        fallbackDriveBooks.push(`${book.label} (${driveResult.note})`);
+      }
+    }
+
+    if (normalizedDriveLinks.length > 0) {
+      if (fetchedDriveBooks.length > 0) {
+        driveFetchStatus = 'fetched';
+        const baseMsg = `Fetched ${fetchedDriveBooks.length} of ${normalizedDriveLinks.length} Google Drive textbook${normalizedDriveLinks.length === 1 ? '' : 's'}: ${fetchedDriveBooks.join(', ')}.`;
+        driveFetchNote =
+          fallbackDriveBooks.length > 0
+            ? `${baseMsg} Fallback used for: ${fallbackDriveBooks.join('; ')}.`
+            : baseMsg;
+      } else {
+        driveFetchStatus = 'fallback';
+        driveFetchNote =
+          normalizedDriveLinks.length === 1
+            ? fallbackDriveBooks[0]
+            : `Could not directly fetch ${fallbackDriveBooks.length} Drive links (private/restricted or >10MB) — seamlessly used local repository uploads & DAV syllabus.`;
+      }
+    }
+
+    // 2) Attach uploaded local IndexedDB repository documents (extracted text preferred for low RAM; inlineData for scanned PDFs/images)
+    const safeDocs = Array.isArray(documents) ? documents.slice(0, 8) : [];
+
+    for (const doc of safeDocs) {
+      const catLabel = (doc.docCategory || 'paper').toUpperCase();
+      sourceDocNames.push(`${doc.fileName} (${catLabel})`);
+
+      if (doc.extractedText && doc.extractedText.trim().length >= 80) {
+        parts.push({
+          text: `=== UPLOADED SOURCE DOCUMENT: ${doc.fileName} [Category: ${catLabel}] ===\n${doc.extractedText.slice(0, 45000)}`,
+        });
+      } else if (doc.inlineBase64 && doc.inlineBase64.length > 0) {
+        if (totalBinaryChars + doc.inlineBase64.length <= MAX_TOTAL_BINARY_CHARS) {
+          totalBinaryChars += doc.inlineBase64.length;
+          parts.push({
+            inlineData: {
+              mimeType: doc.mimeType || 'application/pdf',
+              data: doc.inlineBase64,
+            },
+          });
+          parts.push({
+            text: `(The attached file above is "${doc.fileName}", category: ${catLabel}. Extract its exact DAV exam pattern, question difficulty, recurring chapter weightage, and textbook exercises.)`,
+          });
+        }
+      }
+    }
+
+    if (vaultHotspotsSummary?.trim()) {
+      sourceDocNames.push('DAV Paper Vault Hotspots');
+    }
+    if (vaultBlueprintsSummary?.trim()) {
+      sourceDocNames.push('Vault Chapter Blueprints');
+    }
+    if (weakTargetSummary?.trim()) {
+      sourceDocNames.push('Live Weak/Hard/Backlog Targets');
+    }
+
+    const chapterListText = (subjectChapters || [])
+      .map(
+        (c, i) =>
+          `${i + 1}. ${c.title} — ${c.marksWeightage}M [${c.termOrigin || 'Term-2'}${c.priorityTier ? ` · ${c.priorityTier}` : ''} · Status: ${c.status}${c.isHard ? ' · HARD' : ''}]`
+      )
+      .join('\n');
+
+    const isHindiOrSanskrit = /hindi|sanskrit|हिंदी|संस्कृत/i.test(subjectName);
+    const isLanguageSubject = /english|hindi|sanskrit|हिंदी|संस्कृत/i.test(subjectName);
+    const multiBookCoverageNote =
+      normalizedDriveLinks.length > 1
+        ? `(B2) MULTI-TEXTBOOK COVERAGE REQUIREMENT (${normalizedDriveLinks.length} Books Linked for ${subjectName}):\nThe student attached multiple official textbooks for ${subjectName}: ${normalizedDriveLinks
+            .map((b, idx) => `Book ${idx + 1}: "${b.label}"`)
+            .join(' + ')}.\nYou MUST ensure well-balanced ${resolvedTargetMarks}-mark exam coverage across ALL attached books — specifically balancing Literature / Reader chapters (RTC, short & long comprehension answers, character/theme questions) AND Grammar / Practice / Abhyas Sagar exercises (applied grammar, editing/omission, transformation, writing skills, textbook exercise drills) according to authentic DAV Class VII Bihar Zone blueprint marks!\n`
+        : normalizedDriveLinks.length === 1
+          ? `(B2) LINKED DAV TEXTBOOK: "${normalizedDriveLinks[0].label}". Mirror its chapter terminology and textbook exercise patterns.\n`
+          : '';
+
+    const architectureGuide = (() => {
+      if (resolvedTargetMarks === 70) {
+        if (isLanguageSubject && pyqPatternSummary) {
+          return `MANDATORY 70-MARK AUTHENTIC DAV CLASS VII BIHAR ZONE PAPER ARCHITECTURE (MUST SUM TO EXACTLY 70 MARKS):
+- Strictly follow the official DAV Paper Vault section structure provided in (A) above for ${subjectName} (Reading / अपठित, Writing / रचनात्मक, Grammar / व्याकरणम्, and Literature / ज्ञान सागर / पठित) so section totals sum to EXACTLY 70 MARKS!
+- Include MCQs / objective items, short answers, long/value-based answers, and internal choices ("OR" in internalChoiceText) on long/writing questions just like real DAV Bihar Zone annual papers.
+- CHECK TOTAL: SUM OF ALL SECTION MARKS = 70 MARKS EXACTLY! (Duration: ${resolvedDurationMinutes} minutes, i.e., 2.5 to 3 Hours.)`;
+        }
+        return `MANDATORY 70-MARK AUTHENTIC DAV CLASS VII BIHAR ZONE PAPER ARCHITECTURE (MUST SUM TO EXACTLY 70 MARKS):
+- If the DAV Paper Vault Pattern in (A) above gives exact Bihar Zone sections for ${subjectName} totaling 70 Marks, mirror that exact DAV Bihar Zone section breakdown and mark split!
+- Otherwise follow the authentic standard 70-Mark DAV Class VII Bihar Zone theory architecture:
+  * Section A (MCQs & Assertion-Reasoning): 14 questions × 1 mark = 14 Marks (11 conceptual/competency MCQs with 4 options + 3 Assertion-Reasoning questions with standard A/B/C/D options).
+  * Section B (Very Short Answer): 6 questions × 2 marks = 12 Marks (Give Reason / Definitions / Direct Computations; include internal choice "OR" on at least 2 questions in internalChoiceText).
+  * Section C (Short Answer): 7 questions × 3 marks = 21 Marks (3-point Analytical / Numericals / Ray Diagrams / Classify & Explain; include internal choice "OR" on at least 2 questions).
+  * Section D (Long Answer): 3 questions × 5 marks = 15 Marks (Derivations / Proofs / Experiments with Diagram / Value-Based or Map-linked Long Questions; include internal choice "OR" on at least 2 questions).
+  * Section E (Case-Study / Map / Diagram-Based Questions): 2 questions × 4 marks = 8 Marks (Put the complete case-study passage, experiment scenario, or map/diagram prompt in "passage" and clear sub-questions (a) 1M, (b) 1M, (c) 2M inside "questionText").
+- CHECK TOTAL: 14 + 12 + 21 + 15 + 8 = 70 MARKS EXACTLY! (Duration: ${resolvedDurationMinutes} minutes, i.e., 2.5 to 3 Hours.)`;
+      }
+
+      if (resolvedTargetMarks === 40) {
+        return `MANDATORY 40-MARK AUTHENTIC DAV CLASS VII BIHAR ZONE PT-4 PAPER ARCHITECTURE (MUST SUM TO EXACTLY 40 MARKS):
+- Section A (MCQs & Assertion-Reasoning): 10 questions × 1 mark = 10 Marks (8 MCQs with 4 options + 2 Assertion-Reasoning questions with standard A/B/C/D options).
+- Section B (Very Short Answer): 4 questions × 2 marks = 8 Marks (Include internal choice "OR" on at least 1 question).
+- Section C (Short Answer): 3 questions × 3 marks = 9 Marks (Include internal choice "OR" on at least 1 question).
+- Section D (Long Answer): 1 question × 5 marks = 5 Marks (Must include an internal choice "OR" in internalChoiceText).
+- Section E (Case-Study / Map / Diagram-Based): 2 questions × 4 marks = 8 Marks (Put the complete passage/scenario/diagram prompt in "passage" and sub-questions (a) 1M, (b) 1M, (c) 2M in "questionText").
+- CHECK TOTAL: 10 + 8 + 9 + 5 + 8 = 40 MARKS EXACTLY! (Duration: ${resolvedDurationMinutes} minutes.)`;
+      }
+
+      if (resolvedTargetMarks === 50) {
+        return `MANDATORY 50-MARK AUTHENTIC DAV CLASS VII BIHAR ZONE PAPER ARCHITECTURE (MUST SUM TO EXACTLY 50 MARKS):
+- Section A (MCQs & Assertion-Reasoning): 12 questions × 1 mark = 12 Marks (10 MCQs + 2 Assertion-Reasoning with 4 options).
+- Section B (Very Short Answer): 6 questions × 2 marks = 12 Marks (Include internal choice "OR" on at least 2 questions).
+- Section C (Short Answer): 4 questions × 3 marks = 12 Marks (Include internal choice "OR" on at least 1 question).
+- Section D (Long Answer): 2 questions × 5 marks = 10 Marks (Include internal choice "OR" on at least 1 question).
+- Section E (Case-Study / Diagram / Application-Based): 1 question × 4 marks = 4 Marks (Complete scenario in "passage" with sub-questions (a) 1M, (b) 1M, (c) 2M).
+- CHECK TOTAL: 12 + 12 + 12 + 10 + 4 = 50 MARKS EXACTLY! (Duration: ${resolvedDurationMinutes} minutes.)`;
+      }
+
+      return `MANDATORY ${resolvedTargetMarks}-MARK AUTHENTIC DAV CLASS VII BIHAR ZONE PAPER ARCHITECTURE (MUST SUM TO EXACTLY ${resolvedTargetMarks} MARKS):
+- Organize the paper into official DAV sections:
+  * Section A — MCQs & Assertion-Reasoning (1 mark each, ~20–25% of total marks)
+  * Section B — Very Short Answer (2 marks each, ~18–20% of total marks)
+  * Section C — Short Answer (3 marks each, ~25–30% of total marks)
+  * Section D — Long Answer (5 marks each, ~18–22% of total marks, with internal choice "OR")
+  * Section E — Case-Study / Map / Diagram-Based (4 marks each, ~10–15% of total marks, with full scenario in "passage")
+- Verify carefully that the sum of all question marks across Sections A, B, C, D, and E equals **EXACTLY ${resolvedTargetMarks} MARKS**! (Duration: ${resolvedDurationMinutes} minutes.)`;
+    })();
+
+    const promptText = `You are the Head Paper Setter for D.A.V. Public Schools — Bihar Zone (DAV CMC, New Delhi) creating an authentic, exam-ready **${resolvedTargetMarks}-Mark Class VII ${resolvedExamLabel} Question Paper** for **${subjectName}**.
+
+SYLLABUS CHAPTERS FOR ${subjectName.toUpperCase()}:
+${chapterListText || 'Standard DAV Class VII Full Annual Syllabus'}
+
+${pyqPatternSummary ? `(A) DAV PAPER VAULT — AUTHENTIC BIHAR ZONE EXAM PATTERN & STYLE RULES:\n${pyqPatternSummary}\n` : ''}
+${vaultBlueprintsSummary?.trim() ? `(A2) VAULT BIHAR ZONE / CHAPTER-WISE BLUEPRINTS:\n${vaultBlueprintsSummary.slice(0, 5000)}\n` : ''}
+${vaultHotspotsSummary?.trim() ? `(A3) VAULT RECURRING PYQ HOTSPOT CHAPTERS & CONCEPTS:\n${vaultHotspotsSummary.slice(0, 5500)}\n` : ''}
+${weakTargetSummary?.trim() ? `(C) LIVE STUDENT WEAK / HARD / BACKLOG CHAPTERS & REVISION QUEUE CONCEPTS (INCLUDE TARGETED HIGH-YIELD PRACTICE QUESTIONS FOR THESE):\n${weakTargetSummary.slice(0, 3500)}\n` : ''}
+${customFocusNotes?.trim() ? `STUDENT CUSTOM FOCUS REQUEST:\n${customFocusNotes.trim().slice(0, 600)}\n` : ''}
+${safeDocs.length > 0 || driveFetchStatus === 'fetched' ? `(B) UPLOADED LOCAL REPOSITORY BOOKS & PREVIOUS PAPERS ATTACHED ABOVE:\nAnalyze every attached Google Drive textbook PDF and uploaded Previous Year Paper (PT-1 / Half-Yearly / PT-3 / PT-4 / Annual) above to mirror authentic DAV Bihar Zone phrasing, chapter weightage, and textbook exercise style!\n` : 'No local PDF/image uploaded yet — strictly combine the DAV Paper Vault Bihar Zone patterns, recurring PYQ hotspots, and official DAV Class VII CMC textbook exercises.'}
+${multiBookCoverageNote}
+${architectureGuide}
+
+QUALITY & BIHAR ZONE AUTHENTICITY RULES:
+1. ${isHindiOrSanskrit ? `Write all questions, passages, options, and Answer Key in crisp, authentic Devanagari script matching DAV Class VII Bihar Zone ${subjectName} textbook style (ज्ञान सागर / अभ्यास सागर / सुरभिः).` : `Write in formal D.A.V. Public Schools (Bihar Zone) Class VII board examination English.`}
+2. STRICTLY replicate the authentic question style, difficulty balance (~30% Easy / direct textbook, ~50% Moderate / application & numericals, ~20% HOTS / Assertion-Reason / Case-Study / Map / Diagram), and recurring chapter weightage followed in DAV Bihar Zone schools for years.
+3. Include exact chapter or book reference in "chapterRef" for every question.
+4. UNIFIED BLEND: Honor DAV Paper Vault blueprints & recurring PYQ hotspot concepts, draw authentic phrasing & balanced Literature + Grammar/Practice coverage from ALL linked textbooks and uploaded papers, AND ensure the student's live Weak / Hard / Backlog chapters & Revision Queue concepts receive strong targeted practice (especially in Sections B, C, D & E)!
+5. For EVERY question, provide a crisp, exam-ready "answerKey" (exact option/final answer + concise 1–3 line model solution so every question stays complete and well-formatted) AND "markingSteps" (brief DAV step-marking rubric like "1M formula + 1M substitution + 1M answer").
+6. Set "totalMarks" to ${resolvedTargetMarks} and "durationMinutes" to ${resolvedDurationMinutes}.
+7. In "patternAnalysisSummary", explain concisely (2–3 sentences) how the ${resolvedTargetMarks}-mark paper replicated DAV Bihar Zone Vault blueprints/hotspots, linked textbooks/uploaded papers, and the student's live weak/hard/backlog chapters.
+8. In "chapterWeightageBreakdown", list how all ${resolvedTargetMarks} marks are distributed across the chapters/grammar units (the marks in this breakdown MUST sum to ${resolvedTargetMarks}).
+9. Return strictly valid JSON matching the schema.`;
+
+    parts.push({ text: promptText });
+
+    const finalPaperConfig = {
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          title: { type: Type.STRING },
+          examSession: { type: Type.STRING },
+          totalMarks: { type: Type.NUMBER },
+          durationMinutes: { type: Type.NUMBER },
+          generalInstructions: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+          },
+          patternAnalysisSummary: { type: Type.STRING },
+          chapterWeightageBreakdown: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                chapter: { type: Type.STRING },
+                marks: { type: Type.NUMBER },
+                rationale: { type: Type.STRING },
+              },
+              required: ['chapter', 'marks', 'rationale'],
+            },
+          },
+          sections: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                sectionCode: { type: Type.STRING },
+                title: { type: Type.STRING },
+                instructions: { type: Type.STRING },
+                totalMarks: { type: Type.NUMBER },
+                questions: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      qNo: { type: Type.STRING },
+                      questionType: { type: Type.STRING },
+                      marks: { type: Type.NUMBER },
+                      chapterRef: { type: Type.STRING },
+                      passage: { type: Type.STRING },
+                      questionText: { type: Type.STRING },
+                      options: {
+                        type: Type.ARRAY,
+                        items: { type: Type.STRING },
+                      },
+                      internalChoiceText: { type: Type.STRING },
+                      answerKey: { type: Type.STRING },
+                      markingSteps: { type: Type.STRING },
+                    },
+                    required: [
+                      'qNo',
+                      'questionType',
+                      'marks',
+                      'chapterRef',
+                      'questionText',
+                      'answerKey',
+                    ],
+                  },
+                },
+              },
+              required: ['sectionCode', 'title', 'instructions', 'totalMarks', 'questions'],
+            },
+          },
+        },
+        required: [
+          'title',
+          'examSession',
+          'totalMarks',
+          'durationMinutes',
+          'generalInstructions',
+          'patternAnalysisSummary',
+          'chapterWeightageBreakdown',
+          'sections',
+        ],
+      },
+    };
+
+    let parsed: Record<string, unknown>;
+    try {
+      const response = await generateContentResilient(ai, {
+        contents: { parts },
+        config: finalPaperConfig,
+        primaryTimeoutMs: 22000,
+        fallbackTimeoutMs: 65000,
+      });
+      parsed = parseJsonSafe<Record<string, unknown>>(
+        response.text,
+        `Gemini returned an empty or incomplete response while generating the ${resolvedTargetMarks}-mark paper.`
+      );
+      if (!Array.isArray(parsed.sections) || parsed.sections.length === 0) {
+        throw new Error('Generated paper contained no sections.');
+      }
+    } catch (firstParseOrGenErr) {
+      // One automatic recovery retry on FAST_FALLBACK_MODEL if JSON was truncated or empty
+      console.warn(
+        '[Generate Final Paper] Retrying once on fast fallback after error:',
+        firstParseOrGenErr instanceof Error ? firstParseOrGenErr.message : String(firstParseOrGenErr)
+      );
+      const retryResp = await generateContentResilient(ai, {
+        contents: { parts },
+        config: finalPaperConfig,
+        forceFallback: true,
+        fallbackTimeoutMs: 65000,
+      });
+      parsed = parseJsonSafe<Record<string, unknown>>(
+        retryResp.text,
+        `Could not parse a complete ${resolvedTargetMarks}-mark DAV paper from Gemini. Please try again.`
+      );
+    }
+
+    const paper = {
+      id: `final-paper-${Date.now()}`,
+      subjectId: subjectId || subjectName.toLowerCase(),
+      subjectName,
+      title: String(
+        parsed.title || `D.A.V. Public Schools (Bihar Zone) — ${resolvedExamLabel} (${subjectName})`
+      ),
+      examSession: String(
+        parsed.examSession || `${resolvedExamLabel} · Class VII · Bihar Zone`
+      ),
+      totalMarks: Number(parsed.totalMarks) || resolvedTargetMarks,
+      durationMinutes: Number(parsed.durationMinutes) || resolvedDurationMinutes,
+      generalInstructions: Array.isArray(parsed.generalInstructions)
+        ? parsed.generalInstructions
+        : [
+            'All questions are compulsory. Internal choices are provided in select questions.',
+            'Read each section carefully and write neat, well-labeled answers.',
+          ],
+      patternAnalysisSummary: String(
+        parsed.patternAnalysisSummary ||
+          `Calibrated to authentic DAV Class VII Bihar Zone ${resolvedTargetMarks}-mark examination pattern.`
+      ),
+      chapterWeightageBreakdown: Array.isArray(parsed.chapterWeightageBreakdown)
+        ? parsed.chapterWeightageBreakdown
+        : [],
+      sections: Array.isArray(parsed.sections) ? parsed.sections : [],
+      sourceDocNames,
+      generatedAt: new Date().toISOString(),
+    };
+
+    res.json({
+      paper,
+      driveFetchStatus,
+      driveFetchNote,
+    });
+  } catch (err) {
+    sendGeminiError(res, err, 'Failed to generate DAV March Final Exam paper.');
   }
 });
 
